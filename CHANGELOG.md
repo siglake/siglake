@@ -1,5 +1,89 @@
 # Changelog
 
+## 1.0.6, not yet released
+
+### Changed
+
+- **Where a lock in the catalog's database is what holds a program up, the
+  program says so to all that ask**: `the catalog at ... was locked a moment
+  ago`, where 1.0.5 said `could not be reached a moment ago`. It is so where the
+  program has yet to connect, as at its start or once its connection was lost.
+  Of several that ask at once one waits for the lock, for five seconds at the
+  default. The others, and whoever asks within a second after it, are told what
+  it found, in the log and in a reader's answer 503. It is the same lock. A line
+  with `has it locked` can come before, or some seconds after (six in a run with
+  a server of several tables), or not at all: so in a run where the lock had
+  gone by then, and in one where a reader's question was what waited, whose
+  answer had the words. What tells it in each case is the count:
+  `siglake_catalog_locks_waited_out`, and of a reader
+  `siglake_query_catalog_locks_waited_out`, has gone up by one for the one that
+  waited, and not for those who are told so. Where the database cannot be
+  reached, `could not be reached a moment ago` is said as before. By the code it
+  is also still said of a lock where `SIGLAKE_CATALOG_LOCK_SECS` is 0.
+- **A program whose role may not read one of the catalog's tables, and may not
+  make tables either, is told which table that is**: in a run `permission denied
+  for table iceberg_tables`, where 1.0.5 said `permission denied for schema
+  public`. That was of the right to make tables, which the role does not need
+  for these three, as they are there. What mends this refusal is `GRANT SELECT
+  ON iceberg_tables, iceberg_namespace_properties, siglake_keepers TO <role>`.
+  It is for the one question that every program asks as it connects. Until it is
+  given, as in 1.0.5 by the code, and each of these was a run of this release, a
+  server of one table and a compactor of one table end at once, with status 1. A
+  server of several tables ends too where its log has rows left. Without any it
+  is up and not ready, and so is a reader. And **a compactor of all namespaces
+  stays up and works on no table**: its log says that the catalog could not be
+  asked. Give a program that writes `INSERT`, `UPDATE` and `DELETE` on the three
+  too: with those, and no right to make tables, a server committed its rows in a
+  run. The role that made the tables has all of it. (A compactor of namespaces
+  has a table of its own beside the three, `siglake_compactors`, by which
+  several share the work. The first one makes it, and needs the right for that.
+  In a run one without that right worked on every table, as if it were the only
+  one, and its log said that the catalog could not be asked for its compactors.)
+  A role that may make tables goes on without the right to one of the three, as
+  before, but for one with a schema of its own ("Fixed", below): in a run a
+  reader without that to `siglake_keepers`, which it asks for only as it
+  connects, was ready and answered.
+
+### Fixed
+
+- **The start of a server of one table waits while a table of the catalog's is
+  locked**, and so does `siglake compact` of one table whose `--look-secs` is
+  less than a second. In 1.0.5 both waited five seconds for the lock and ended
+  with status 1 as they asked again, in runs half a second later (1.0.5, "Not in
+  it yet": "A server of one table ends its start where a table of the catalog's
+  is locked for longer than five seconds"). They asked within the second in
+  which a program does not connect anew, and were told that the catalog could
+  not be reached, which ends a start. Now they are told of the lock, and ask
+  until it has gone. In a run with a lock of 20 seconds, each started one second
+  into it, both waited for 19.0 seconds and went on as the lock went. By the
+  code, and not tried: where the lock goes in the second after a try that it
+  ended, the server notices it up to a second later, and the compactor up to
+  two. With `SIGLAKE_CATALOG_LOCK_SECS` at 0 both still end after ten seconds,
+  as runs showed. (Pull request #29, with the first entry under "Changed".)
+- **A role with a schema of its own that may not read one of the catalog's three
+  tables gets no second, empty catalog there any more** (1.0.5, "Not in it yet":
+  "A role with a schema of its own that may not read one of the catalog's three
+  tables gets a second, empty catalog, without a word"). Where all three are
+  there, a program makes none and goes on with those, and is refused only where
+  it asks for the one that it may not read. In runs with such a role, none was
+  made in its schema. Without the right to `siglake_keepers` its `siglake
+  catalog list` printed the tables and a reader answered. Without that to
+  `iceberg_tables` the list ended with status 1 and `permission denied for table
+  iceberg_tables`, and printed the tables once the right was given. **A second
+  catalog that an older release made is not taken away**, and the programs of
+  that role still ask it: in a run with three such tables made by hand the list
+  printed nothing, also once the rights were given. By the code a program of an
+  older release that runs as such a role still makes one: give the rights first,
+  or move all of that role's programs. What to do about it is in that entry of
+  1.0.5. Where one of the three is not there at all, a second catalog can still
+  be made in this way: that is not mended. Nor is it for `siglake_compactors`:
+  in runs a compactor of all namespaces made one in its role's schema where
+  there was none, and where the role had no right to the one in `public`. It
+  does not see the compactors that are in another, nor they it. Of the
+  compactors one alone keeps a table at a time, and only that one begins merges
+  of it, but the work is not shared: in a run one took the three tables that
+  another had handed to a third, and no way out of it was run.
+
 ## 1.0.5, 1 January 2027
 
 ### Moving from 1.0.4

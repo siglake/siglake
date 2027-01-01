@@ -1078,7 +1078,7 @@ change.
 | 429 | `busy` | as many questions that read a workspace's tables are under way as the file of limits gives that workspace at once (`questions_at_once`); ask again (`Retry-After: 1`) |
 | 503 | `busy` | as many questions are under way as may be; ask again (`Retry-After: 1`) |
 | 503 | `long` | the question is a long one by its plan, and the reader is answering as many of those as it does at once (`--long-questions`); ask again after the seconds `Retry-After` says, 3 to 8 |
-| 503 | `catalog` | the catalog could not be reached to find or read a table the question names; ask again (`Retry-After: 1`). Tables the reader has read are answered for meanwhile, from the last version it saw |
+| 503 | `catalog` | the catalog could not be reached to find or read a table the question names, or another session of the catalog's database has the catalog locked (the words then say `locked`, but not with `SIGLAKE_CATALOG_LOCK_SECS` at 0); ask again (`Retry-After: 1`). Tables the reader has read are answered for meanwhile, from the last version it saw |
 | 503 | `store` | a read from the store failed, after as many tries as the store's client makes; nothing is wrong with the question: ask again (`Retry-After: 1`) |
 | 503 | `peer` | a reader that answered a part of the question was lost when some of the part had been taken, and rows of the answer had been sent: said in the last line of an answer sent as lines of JSON, with the reader and the part. Ask again. An answer sent whole does not fail so: the reader answers it again by itself |
 | 403, 409 | `part` | asked at `/peer`, where the readers of one deployment ask each other for parts of a question: no part of this API ([running.md](running.md#what-readers-say-to-each-other)) |

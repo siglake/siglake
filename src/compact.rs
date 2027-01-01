@@ -1239,6 +1239,9 @@ mod tests {
         let store = Store::open(&location.parse().unwrap(), "us-west-2").unwrap().unwrap();
         let store = store.in_catalog(Catalog::postgres(&own), crate::catalog::TableName { namespace: "locked".to_string(), table: "logs".to_string() });
         Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        // A catalog with no connection yet, as a program that has just been
+        // started has: it meets the lock in what it asks as it connects.
+        let store = store.in_catalog(Catalog::postgres(&own), crate::catalog::TableName { namespace: "locked".to_string(), table: "logs".to_string() });
         let holder = crate::iceberg::tests::session(&own).await;
         holder.batch_execute("BEGIN; LOCK TABLE iceberg_tables IN ACCESS EXCLUSIVE MODE").await.unwrap();
         let args = Cli::parse_from(["x", "--table", &location, "--name", "c1", "--look-secs", "0.02", "--until-idle-secs", "0.05", "--upkeep=false"]).args;

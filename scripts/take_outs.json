@@ -3965,6 +3965,13 @@
     "new": "                    let what = Silent::Away;"
   },
   {
+    "name": "a-slow-failure-that-is-no-lock-is-tried-again-at-once",
+    "file": "src/catalog.rs",
+    "by": "core: a_database_that_closes_late_is_not_tried_again_at_once",
+    "old": "                if began.elapsed() >= TRY_AGAIN_AFTER {",
+    "new": "                if waited_out(&err) && began.elapsed() >= TRY_AGAIN_AFTER {"
+  },
+  {
     "name": "a-lock-wait-while-making-catalog-tables-is-not-told",
     "file": "src/catalog.rs",
     "by": "core: a_start_against_a_locked_or_denied_catalog_is_tried_again_and_told",

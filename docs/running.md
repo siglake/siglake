@@ -157,7 +157,15 @@ prototype's repository, before the code moved here.
 - **A Postgres database for the catalog** (`SIGLAKE_CATALOG`), when there is
   more than one table. It holds a row a table (the two tables Iceberg's JDBC
   catalog keeps, and one of siglake's own that says which program keeps each
-  table), and other engines open the tables by name through it. One table by
+  table), and other engines open the tables by name through it. Give the role of
+  every program at least the right to read all three (`GRANT SELECT` on
+  `iceberg_tables`, `iceberg_namespace_properties` and `siglake_keepers`; the
+  role that made them has it): one that may not, and may not make tables either,
+  is refused as it connects. Give a program that writes, a server, a compactor
+  or `siglake upkeep`, `INSERT`, `UPDATE` and `DELETE` on them too, and the
+  first compactor of namespaces the right to make a table of its own beside
+  them, `siglake_compactors`. (One of another role needs all four rights on that
+  table instead.) One table by
   itself needs no catalog. The row alone says which version of its table is the
   newest. So the database has to keep every change it has answered, through a
   crash and through a failover: leave `synchronous_commit` on, and let no copy
@@ -5009,26 +5017,30 @@ connections are more.)
   you have seen whose it is: what it has not committed is lost with it. The
   programs need no restart.
 - Where a whole table of the catalog's is locked, and not a row of it, as by
-  `VACUUM FULL` or a long migration, everything goes as with the catalog away:
-  a server takes rows into its log, a compactor waits, and a reader answers
-  from the versions it last saw. The start of a server of one table was meant
-  to wait for the lock, and in this release it ends after five and a half
-  seconds, with status 1 and `could not be reached a moment ago`, half a second
-  after a line that says `has it locked`: let what runs the server start it
-  again, and a start after the lock has gone goes on. (Kubernetes waits longer
-  before each new start of a container that has ended, up to five minutes by
-  default, so a pod can stand still for minutes after the lock has gone.) A
-  compactor waits (one of a single table, `--table`, whose `--look-secs` is
-  less than a second ends in the same way). A server of several tables starts,
-  and is not ready until the tables with rows left in its log are open; one
-  that has a table of its own beside those that requests name (`--sink` and
+  `VACUUM FULL` or a long migration, everything goes at the worst as with the
+  catalog away: a server takes rows into its log, a compactor waits, and a
+  reader answers from the versions it last saw. The start of a server of one
+  table waits for the lock, and so does a compactor. (The server does not listen
+  meanwhile. By the manifests in `deploy/k8s`, and not tried: after ten minutes
+  of it the server is ended, and started anew.) A server of several tables
+  starts, and is not ready until the tables with rows left in its log are open;
+  one that has a table of its own beside those that requests name (`--sink` and
   `--tables-root`) ends its start with an error, as it does with the catalog
   away. A request for a table that is not open yet is told to send again (503).
+  Where a program has yet to connect, as at its start or once its connection was
+  lost, one of those that ask waits for the lock, and the others are told after
+  it that `the catalog at … was locked a moment ago`, in the log and in a
+  reader's 503. That is the same lock. A line with `has it locked` can come
+  before it or some seconds after, or not at all, as where the lock has gone by
+  then: `siglake_catalog_locks_waited_out`, or of a reader
+  `siglake_query_catalog_locks_waited_out`, has gone up all the same.
 - `SIGLAKE_CATALOG_LOCK_SECS`, in the environment of each program, is that time:
   a number of seconds up to 3600, or 0 for no bound, as it was up to 1.0.4. With
   0 the rest is as it was too: the commits of the server's other tables wait
   behind the one that waits, and each server leaves a statement and a connection
-  in the database every ten seconds or so until the lock goes. (In a run, with
+  in the database every ten seconds or so until the lock goes. And where a whole
+  table of the catalog's is locked, the start of a server of one table ends
+  after ten seconds, as does that of a compactor of one table. (In a run, with
   one table's row locked for a minute, another table of the server had its next
   version only when the lock went, and after 45 seconds the server had four
   connections waiting there.) Leave it unless something of yours holds a lock
@@ -5809,9 +5821,8 @@ request the client has given up on.
 - **A start** opens the server's table, or makes it, before anything is
   taken, and ends where the store or the catalog fails just then: it says
   why, nothing was acknowledged, and what is in the log stays there. The next
-  start goes on, so let what runs the server start it again. (In this release
-  it ends so too where something else has only locked the catalog for longer
-  than five seconds, which a server of one table was meant to wait for: [When
+  start goes on, so let what runs the server start it again. (Where something
+  else has only locked the catalog, a server of one table waits for it: [When
   the catalog is away](#when-the-catalog-is-away). And a start that is refused
   since the catalog was put back is refused again until that is seen to: [When
   the catalog's database is put

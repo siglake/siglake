@@ -8169,6 +8169,10 @@ mod tests {
             });
             Instant::now()
         });
+        // A catalog with no connection yet, as a program that has just been
+        // started has. Over the first start's connection the program does not
+        // ask what it asks as it connects, which is where the lock is met.
+        table.next_asks(table.catalog.another());
         let server = table.start();
         assert!(from.elapsed() > crate::catalog::LOCK_WAIT * 2, "{:?}", from.elapsed());
         table.send(&server, 7);
