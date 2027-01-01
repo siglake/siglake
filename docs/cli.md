@@ -126,11 +126,11 @@ address on this machine (`localhost`, `127.0.0.1`, `[::1]`).
 
 ```
 endpoint  https://ask.example.com  (profile work)
-reader    1.0.4
+reader    1.0.5
 ready     yes
 asking    allowed with a token, of 3 tables
 trailers  arrive: the count of an answer's rows, and whether it was cut, in every form
-client    1.0.4
+client    1.0.5
 ```
 
 `--json` gives the same as one object. The exit code is 0 only when the

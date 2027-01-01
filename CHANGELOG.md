@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.5, not yet released
+## 1.0.5, 1 January 2027
 
 ### Moving from 1.0.4
 
