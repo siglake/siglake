@@ -316,6 +316,42 @@ async fn a_question_asked_in_parts_is_answered_as_by_one_reader_at_each_cut() {
     }
 }
 
+/// Questions that keep a few rows by what is not the table's time and give
+/// columns names of their own, or ask something of the few: over a time
+/// that begins and ends inside files and reaches into few of them.
+fn named_by_the_question() -> Vec<String> {
+    let few = format!("timestamp_ns >= {} and timestamp_ns < {}", time(900), time(1_950));
+    vec![
+        format!("select body as message, service_name as service from logs where {few} order by message limit 7"),
+        format!("select service_name as body, body as service_name from logs where {few} order by service_name limit 7"),
+        format!("with few as (select service_name as service, body as message from logs where {few}) select message, service from few order by service desc, message limit 7"),
+        format!("select service_name, count(*) as n from (select body, service_name from logs where {few} order by body limit 30) as few group by service_name order by service_name"),
+    ]
+}
+
+/// The parts of such a question may have a column by two names where they
+/// are cut, the table's in one and the question's in another: then they do
+/// not fit. It is answered as one reader answers it all the same, and no
+/// reader is left out for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_that_names_its_columns_leaves_no_peer_out() {
+    let mut unfit = 0;
+    for of in [2, 3, 4] {
+        let readers = Readers::of("as", of).await;
+        let (asker, alone) = (readers.asker().await, readers.alone().await);
+        for sql in named_by_the_question() {
+            assert_eq!(answered(&asker, &sql).await.0, answered(&alone, &sql).await.0, "{of} readers: {sql}");
+            assert_eq!(measured(&asker, "siglake_query_peers_at_hand").await, of as u64 - 1, "{of} readers: {sql}");
+        }
+        for (why, parts) in asker.engine.parts_not_given() {
+            assert!(why == "question" || parts == 0, "{of} readers: {parts} parts not given: {why}");
+            unfit += parts;
+        }
+        readers.gone();
+    }
+    assert!(unfit > 0, "every part fitted, so these questions show nothing");
+}
+
 /// The values a question names go with its parts: every reader puts them
 /// where the question names them, and plans the question it would be with
 /// them written out.
@@ -714,21 +750,29 @@ async fn a_part_that_does_not_come_as_asked_is_run_by_the_reader_that_asked() {
         ];
         cases.extend(mistaken().into_iter().map(|(what, changed)| (what, reached_as(last, changed))));
         for (what, client) in cases {
+            // One that planned on the same terms and gave what does not fit is no worse a reader for it.
+            let unfit = ["cutting its plan elsewhere", "giving other columns"].contains(&what);
             let asker = readers.asker_with(client, LONG).await;
             // The answer is one reader's, of as many parts as there are readers, one of them run here.
             let (rows, stats) = answered(&asker, STATES).await;
             assert_eq!((sorted(rows), &stats["parts"], stats.get("asked_again_alone")), (whole.clone(), &parts(of, "states", 1), None), "{of} readers, the last {what}");
             // And the reader is left out of the question after it: asked of the others, where there are any.
+            // One whose part did not fit is asked for its part of that one too, which fits no better here.
             let (rows, stats) = answered(&asker, SORTED).await;
-            let among = (of > 2).then(|| parts(of - 1, "sorted", 0));
+            let among = if unfit { Some(parts(of, "sorted", 1)) } else { (of > 2).then(|| parts(of - 1, "sorted", 0)) };
             assert_eq!((rows, stats.get("parts")), (whole_sorted.clone(), among.as_ref()), "{of} readers, the last {what}");
-            assert_eq!(stats.get("one_reader"), (of == 2).then_some(&json!("no_peer")), "{of} readers, the last {what}");
+            assert_eq!(stats.get("one_reader"), (of == 2 && !unfit).then_some(&json!("no_peer")), "{of} readers, the last {what}");
             settled(&asker).await;
             assert_eq!(metric(&asker, "siglake_query_questions_failed"), 0, "{of} readers, the last {what}");
             // Counted by the reader that asked: the questions it asked in parts, their parts asked
             // of the others, the one of them it ran itself, and none lost.
-            let (questions, asked) = if of > 2 { (2, 2 * of as u64 - 3) } else { (1, 1) };
-            assert_eq!(asker.engine.parts_asked(), [questions, asked, 1, 0], "{of} readers, the last {what}");
+            let (questions, asked, run_here) = match unfit {
+                true => (2, 2 * (of as u64 - 1), 2),
+                false if of > 2 => (2, 2 * of as u64 - 3, 1),
+                false => (1, 1, 1),
+            };
+            assert_eq!(asker.engine.parts_asked(), [questions, asked, run_here, 0], "{of} readers, the last {what}");
+            assert_eq!(asker.engine.parts_not_given().iter().find(|(why, _)| *why == "question").map(|(_, parts)| *parts), Some(if unfit { 2 } else { 0 }), "{of} readers, the last {what}");
         }
         // A part cut elsewhere that gives the very columns of the reader's own cut is told by the words of
         // its cut alone: a sort that keeps a row more. Nothing of it is taken, and its part is run here.

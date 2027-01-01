@@ -1419,7 +1419,9 @@ fn in_columns(rows: Arc<dyn ExecutionPlan>, columns: &SchemaRef) -> Result<Arc<d
 /// begins and ends inside files and reaches into few of them has parts of
 /// both kinds: they came in columns of the same names and types, in two
 /// orders, and were not put together. In the order of their names they
-/// come in one.
+/// come in one, where the question gives them no names of its own: a plan
+/// that puts them in the question's order names them as the question does,
+/// and the parts of `select body as message` may still not fit.
 ///
 /// Where two columns have one name, which a question may not ask of one
 /// table, the sort is left as it is.

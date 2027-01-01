@@ -2641,10 +2641,15 @@ impl Engine {
                 })
             };
             let theirs = match asked_of.begun().await {
-                Ok(coming) => asking::PartExec::new(coming, columns.clone(), order.as_ref(), here, divided.clone()).and_then(|theirs| {
-                    let (terms, reads) = (theirs.terms.clone(), theirs.cut.clone());
-                    gathering.take(part, &terms, &reads, Arc::new(theirs)).map_err(|refused| asking::NoPart::of(asking::Lacks::Version, refused.to_string()))
-                }),
+                Ok(coming) => {
+                    let on_our_terms = coming.terms == terms;
+                    asking::PartExec::new(coming, columns.clone(), order.as_ref(), here, divided.clone())
+                        .and_then(|theirs| {
+                            let (terms, reads) = (theirs.terms.clone(), theirs.cut.clone());
+                            gathering.take(part, &terms, &reads, Arc::new(theirs))
+                        })
+                        .map_err(|refused| asking::NoPart::unfit(on_our_terms, refused))
+                }
                 Err(why) => Err(why),
             };
             // Refused, busy, away, of another build, on other terms or

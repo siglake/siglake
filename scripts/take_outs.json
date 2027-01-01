@@ -5884,11 +5884,11 @@
     "new": "let [(_, table)] = scanned.as_slice() else { return Ok(None) };"
   },
   {
-    "name": "a-peer-whose-columns-come-in-another-order-is-left-out",
+    "name": "a-peer-whose-part-does-not-fit-is-left-out",
     "file": "query/src/asking.rs",
-    "by": "reader: a_peer_whose_part_has_its_columns_in_another_order_is_not_left_out",
-    "old": "            return Err(NoPart::of(if theirs == ours { Lacks::Question } else { Lacks::Version }, why.to_string()));",
-    "new": "            return Err(NoPart::of(Lacks::Version, why.to_string()));"
+    "by": "reader: a_peer_whose_part_does_not_fit_is_not_left_out a_part_that_does_not_come_as_asked_is_run_by_the_reader_that_asked",
+    "old": "        let lacks = if on_our_terms { Lacks::Question } else { Lacks::Version };",
+    "new": "        let lacks = Lacks::Version;"
   },
   {
     "name": "a-sorts-columns-are-left-in-the-order-they-were-planned-in",

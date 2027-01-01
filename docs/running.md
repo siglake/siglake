@@ -2471,7 +2471,12 @@ there are parts.
   of the questions of the next 5 seconds, and where peers are found by a name,
   until it has said again which reader it is. A reader is left out for what it
   lacks and not for what the question does: one whose part was refused for
-  memory (507), or for a mistake in its words, is asked for the next.
+  memory (507), or for a mistake in its words, is asked for the next. So is one
+  whose part came and did not fit with the others, having other columns or being
+  cut at another place: readers of one build can plan the parts of one question
+  otherwise, each for the files of its part. The asked reader then runs that
+  part itself or, where its own does not fit either, answers the question alone.
+  Its log says so of a peer once a minute at the most.
 - **Silent.** A reader that is at work on a part says twice a second that it
   is there, from half a second after it was asked until the part has ended.
   One of which nothing comes for `--peers-silent-seconds` (3 unless told) is
@@ -2650,8 +2655,8 @@ where it was told them (`--peers`, `--peers-name`):
 | `siglake_query_peers_lookups_failed` | lookups of the peers' name that gave no answer |
 | `siglake_query_questions_in_parts` | questions it asked in parts |
 | `siglake_query_parts_asked` | the parts of those that it asked of peers: all but its own |
-| `siglake_query_parts_run_here` | those of them it ran itself in a peer's place. Against `parts_asked`, this is how often the peers do not give what they are asked for: some while readers are replaced or one is full, none otherwise |
-| `siglake_query_parts_not_given{why="..."}` | parts that a peer did not give, or not all of, by why. Of the question: `question` (a mistake in it), `memory` (it may hold no more, there or here). Of the peer: `away` (not reached), `silent` (nothing came of it, or no whole piece), `certificate` (no TLS session with it), `secret` (one of the two does not show the other that it has the deployment's secret, or was given none, or what came was not sealed by it), `busy` (no place, or not ready), `refused` (another release, or it does not have the table, or not at that version, or its clock is of another time, or it takes no request so long, which is another `--max-question-bytes` or a proxy's limit on a body, or was not told how long one is, or did not take it for the one sealed for it, which is another reader at the same address or a request changed on its way: the log says which), `time` (the question's time was over there), `failed` (anything else) |
+| `siglake_query_parts_run_here` | those of them it ran itself in a peer's place. Against `parts_asked`, this is how often the peers do not give what they are asked for: some while readers are replaced or one is full, and where a part of a question does not fit with the others, none otherwise |
+| `siglake_query_parts_not_given{why="..."}` | parts that a peer did not give, or not all of, by why. Of the question: `question` (a mistake in it, or a part of it came and did not fit with the others: the peer is sound, and is asked for the next), `memory` (it may hold no more, there or here). Of the peer: `away` (not reached), `silent` (nothing came of it, or no whole piece), `certificate` (no TLS session with it), `secret` (one of the two does not show the other that it has the deployment's secret, or was given none, or what came was not sealed by it), `busy` (no place, or not ready), `refused` (another release, or it does not have the table, or not at that version, or its clock is of another time, or it takes no request so long, which is another `--max-question-bytes` or a proxy's limit on a body, or was not told how long one is, or did not take it for the one sealed for it, which is another reader at the same address or a request changed on its way: the log says which), `time` (the question's time was over there), `failed` (anything else) |
 | `siglake_query_parts_lost` | parts lost when some of their rows had been taken, or that the reader could not run in the peer's place: each a question asked again of this reader alone, or failed |
 
 And of what it answered for them, where it was given the secret:
