@@ -178,9 +178,9 @@ impl std::error::Error for Away {}
 
 /// Whether `err` is of the catalog being away, or was caused by it: its
 /// database not reached, the connection to it lost, the database stopping
-/// or starting, or a statement ended there because it waited for too long
-/// ([`waited_out`]). Not what the URL says wrongly, who it says we are, or
-/// what else the database answers.
+/// or starting, or a statement ended there because it waited for too long,
+/// now or a moment ago ([`waited_out`]). Not what the URL says wrongly, who
+/// it says we are, or what else the database answers.
 pub fn away(err: &anyhow::Error) -> bool {
     let lost = |of: &tokio_postgres::Error| {
         of.is_closed()
@@ -214,7 +214,8 @@ enum Silent {
 
 /// Whether `err` is of a statement that the catalog's database ended before
 /// it was done, since it had waited for as long as it may ([`LOCK_WAIT`]):
-/// nothing of it was done, and it is asked again.
+/// nothing of it was done, and it is asked again. Or of what was not sent,
+/// since a try a moment before it ended so (`Locked`).
 pub fn waited_out(err: &anyhow::Error) -> bool {
     ended_for(err).is_some() || err.chain().any(|cause| cause.is::<Locked>())
 }
@@ -377,7 +378,8 @@ impl LostAnswer {
 /// milliseconds.
 const CONNECT_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 const ANSWER_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 10 });
-/// After a try to connect that ran out of time, none tries for this long.
+/// After a try to connect that took this long and failed, none tries for
+/// this long.
 const TRY_AGAIN_AFTER: Duration = Duration::from_secs(1);
 
 /// How long a statement waits in the database for what another session has
@@ -967,6 +969,12 @@ fn with_the_right(err: anyhow::Error, asked: &str) -> anyhow::Error {
 /// Asks nothing but whether the three tables are there.
 const THERE: &str = "SELECT 1 FROM iceberg_tables LIMIT 0; SELECT 1 FROM iceberg_namespace_properties LIMIT 0; SELECT 1 FROM siglake_keepers LIMIT 0";
 
+/// Asked for a role that may not read one of the three: whether it may make
+/// tables where it would make them, in the first schema of its search path that
+/// it may use. Answered with no row where one of the three is not there. It
+/// makes nothing, waits for no lock on them and needs no right to them.
+const MAY_MAKE: &str = "SELECT has_schema_privilege(current_schema(), 'CREATE') WHERE to_regclass('iceberg_tables') IS NOT NULL AND to_regclass('iceberg_namespace_properties') IS NOT NULL AND to_regclass('siglake_keepers') IS NOT NULL";
+
 /// The database's clock in milliseconds: the one clock every writer's claim
 /// is measured by.
 const DB_NOW_MS: &str = "(extract(epoch FROM clock_timestamp()) * 1000)::bigint";
@@ -1118,19 +1126,42 @@ impl Catalog {
                 .context("the catalog's thread")?
                 .unwrap_or_else(|_| Err(anyhow::Error::new(Away::said(format!("no connection in {} s", CONNECT_WITHIN.as_secs())))))
                 .with_context(|| format!("connect to the catalog at {}", without_password(url)))?;
-            // The tables are made by the first program to find them missing, and
-            // only then: one that may read the catalog and nothing else is not
-            // asked to make anything.
+            // The tables are made by the first program to find them missing. One
+            // that may read all three and nothing else is not asked to make
+            // anything.
             let within = answers_within(lock_wait);
             let (there, create) = (bounded(THERE, lock_wait), bounded(CREATE, lock_wait));
             if let Err(missing) = answered(within, client.batch_execute(&there)).await {
-                // Only where one of them is missing: a role that may only
-                // read, a table that is locked, or a database that gave no
-                // answer is not asked to make anything.
-                if code_of(&missing) != Some(&SqlState::UNDEFINED_TABLE) {
-                    return told(Err(missing), lock_wait).with_context(|| format!("ask the catalog at {}", without_password(url)));
+                // Nor where one of them is locked, or the database gave no
+                // answer. A role that may not read one of them goes on where
+                // it may make tables: it may be one that this program never
+                // asks for. Nothing is made for it while all three are there,
+                // since the making looks only in the first schema of the path.
+                // Where that is a schema of the role's own it would make three
+                // more there, empty, and the role would find those from then
+                // on. One that may not make tables either is told of the table
+                // that it may not read, as that is the right it lacks.
+                let ask = || format!("ask the catalog at {}", without_password(url));
+                let denied = code_of(&missing) == Some(&SqlState::INSUFFICIENT_PRIVILEGE);
+                if !denied && code_of(&missing) != Some(&SqlState::UNDEFINED_TABLE) {
+                    return told(Err(missing), lock_wait).with_context(ask);
                 }
-                told(made(|| answered(within, client.batch_execute(&create))).await, lock_wait).context("make the catalog's tables")?;
+                let may_make = match denied {
+                    true => told(answered(within, client.simple_query(&bounded(MAY_MAKE, lock_wait))).await, lock_wait).map(|said| read(said).0.first().map(|row| row.said(0) == "t")).with_context(ask)?,
+                    false => None,
+                };
+                match may_make {
+                    Some(true) => {}
+                    Some(false) => return Err(missing).with_context(ask),
+                    // One of them is not there.
+                    None => {
+                        let tables = told(made(|| answered(within, client.batch_execute(&create))).await, lock_wait).context("make the catalog's tables");
+                        if denied && tables.as_ref().is_err_and(|err| code_of(err) == Some(&SqlState::INSUFFICIENT_PRIVILEGE)) {
+                            return Err(missing).with_context(ask);
+                        }
+                        tables?;
+                    }
+                }
             }
             anyhow::Ok(Arc::new(Connection { client, heard: Default::default() }))
         };
@@ -2803,6 +2834,140 @@ pub(crate) mod tests {
         assert_eq!(creating.current(&table).await.unwrap(), None);
         drop(holder);
 
+        drop_database(url, &own).await;
+        crate::iceberg::tests::session(url).await.batch_execute(&format!("DROP ROLE {user}")).await.unwrap();
+    }
+
+    /// A role that may connect to the database at `own`, and the URL with
+    /// which it does.
+    async fn own_role(holder: &Client, own: &str) -> (String, String) {
+        let (user, password) = (format!("reader_{}", uuid::Uuid::now_v7().simple()), uuid::Uuid::now_v7().simple().to_string());
+        holder.batch_execute(&format!("CREATE ROLE {user} LOGIN PASSWORD '{password}'")).await.unwrap();
+        let place = own.split_once('@').map_or_else(|| own.split_once("://").unwrap().1, |(_, place)| place);
+        let url = format!("postgres://{user}:{password}@{place}");
+        (user, url)
+    }
+
+    /// Where the three tables of a catalog are in the database, by schema.
+    async fn the_three(holder: &Client) -> Vec<String> {
+        let rows = holder.query("SELECT schemaname || '.' || tablename FROM pg_tables WHERE tablename IN ('iceberg_tables', 'iceberg_namespace_properties', 'siglake_keepers') ORDER BY 1", &[]).await.unwrap();
+        rows.iter().map(|row| row.get(0)).collect()
+    }
+
+    const IN_PUBLIC: [&str; 3] = ["public.iceberg_namespace_properties", "public.iceberg_tables", "public.siglake_keepers"];
+
+    /// In a real database, where `SIGLAKE_TEST_CATALOG` names one: a role
+    /// that may make tables and may not read one of the three connects, and is
+    /// answered of what it may read. A reader that lacks the right to
+    /// `siglake_keepers` asks for it only as it connects, and whoever gave it
+    /// its rights may not know.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_role_that_may_make_tables_goes_on_where_it_may_not_read_one() {
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let (url, own) = (url.trim(), own_database(url.trim()).await);
+        let table = fresh("denied");
+        assert!(Catalog::postgres(&own).swap(&table, None, "a").await.unwrap());
+        let holder = crate::iceberg::tests::session(&own).await;
+        let (user, as_user) = own_role(&holder, &own).await;
+        holder.batch_execute(&format!("GRANT CREATE ON SCHEMA public TO {user}; GRANT SELECT ON iceberg_tables TO {user}")).await.unwrap();
+        for (may, may_not) in [("iceberg_namespace_properties", "siglake_keepers"), ("siglake_keepers", "iceberg_namespace_properties")] {
+            holder.batch_execute(&format!("GRANT SELECT ON {may} TO {user}; REVOKE ALL ON {may_not} FROM {user}")).await.unwrap();
+            let answer = Catalog::postgres(&as_user).current(&table).await;
+            assert_eq!(answer.unwrap_or_else(|err| panic!("without {may_not}: {err:#}")).as_deref(), Some("a"));
+        }
+        assert_eq!(the_three(&holder).await, IN_PUBLIC);
+        drop(holder);
+        drop_database(url, &own).await;
+        crate::iceberg::tests::session(url).await.batch_execute(&format!("DROP ROLE {user}")).await.unwrap();
+    }
+
+    /// The same of a role that may make tables in a schema of its own name
+    /// alone, the first of its search path. It has none there after a start:
+    /// it would find those and no longer the catalog's, in which its tables
+    /// are. What it may not read it is told of when it asks for it, and has
+    /// the answer once it may.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_role_with_a_schema_of_its_own_is_given_no_second_catalog() {
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let (url, own) = (url.trim(), own_database(url.trim()).await);
+        let table = fresh("denied");
+        assert!(Catalog::postgres(&own).swap(&table, None, "a").await.unwrap());
+        let holder = crate::iceberg::tests::session(&own).await;
+        let (user, as_user) = own_role(&holder, &own).await;
+        holder.batch_execute(&format!("CREATE SCHEMA {user} AUTHORIZATION {user}")).await.unwrap();
+        let listed = vec![(table.clone(), "a".to_string())];
+        for may_not in ["siglake_keepers", "iceberg_tables"] {
+            holder.batch_execute(&format!("GRANT SELECT ON iceberg_tables, iceberg_namespace_properties, siglake_keepers TO {user}; REVOKE ALL ON {may_not} FROM {user}")).await.unwrap();
+            let catalog = Catalog::postgres(&as_user);
+            let answer = catalog.tables("denied").await;
+            assert_eq!(the_three(&holder).await, IN_PUBLIC, "without {may_not}");
+            match may_not {
+                "iceberg_tables" => assert!(format!("{:#}", answer.unwrap_err()).contains("permission denied for table iceberg_tables")),
+                _ => assert_eq!(answer.unwrap(), listed),
+            }
+            holder.batch_execute(&format!("GRANT SELECT ON {may_not} TO {user}")).await.unwrap();
+            assert_eq!(catalog.tables("denied").await.unwrap(), listed);
+            assert_eq!(catalog.another().tables("denied").await.unwrap(), listed);
+        }
+        drop(holder);
+        drop_database(url, &own).await;
+        crate::iceberg::tests::session(url).await.batch_execute(&format!("DROP ROLE {user}")).await.unwrap();
+    }
+
+    /// The same of a role that may not make tables: it is told which one it may
+    /// not read. That it may make none is not what it is told, as it needs no
+    /// right to that. Nor is it where all that it does is read-only, as in a
+    /// copy of the database, which refuses the making for another reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_role_that_may_neither_read_nor_make_a_table_is_told_which() {
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let (url, own) = (url.trim(), own_database(url.trim()).await);
+        Catalog::postgres(&own).reached().await.unwrap();
+        let holder = crate::iceberg::tests::session(&own).await;
+        // Before Postgres 15 every role may make tables in `public`. It is the
+        // schema of this test's own database, so no other test misses that.
+        holder.batch_execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC").await.unwrap();
+        let (user, as_user) = own_role(&holder, &own).await;
+        for (given, may_not) in [
+            (format!("GRANT SELECT ON iceberg_namespace_properties TO {user}"), "iceberg_tables"),
+            (format!("GRANT SELECT ON iceberg_tables TO {user}"), "siglake_keepers"),
+            (format!("ALTER ROLE {user} SET default_transaction_read_only = on"), "siglake_keepers"),
+        ] {
+            holder.batch_execute(&given).await.unwrap();
+            let denied = Catalog::postgres(&as_user).reached().await.unwrap_err();
+            let said = format!("{denied:#}");
+            assert!(code_of(&denied) == Some(&SqlState::INSUFFICIENT_PRIVILEGE) && said.starts_with("ask the catalog at ") && said.contains(&format!("permission denied for table {may_not}")), "{said}");
+            assert!(!said.contains("schema") && !said.contains("make the catalog's tables"), "{said}");
+        }
+        assert_eq!(the_three(&holder).await, IN_PUBLIC);
+        drop(holder);
+        drop_database(url, &own).await;
+        crate::iceberg::tests::session(url).await.batch_execute(&format!("DROP ROLE {user}")).await.unwrap();
+    }
+
+    /// The same where another of the three is not there at all. It is made, as
+    /// by any program that finds one missing, where the role may make tables,
+    /// and a role that may not is told what it may not read. One that has no
+    /// schema to make a table in finds none of the three, and is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_table_that_is_missing_is_made_for_a_role_that_may_not_read_another() {
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let (url, own) = (url.trim(), own_database(url.trim()).await);
+        Catalog::postgres(&own).reached().await.unwrap();
+        let holder = crate::iceberg::tests::session(&own).await;
+        let (user, as_user) = own_role(&holder, &own).await;
+        holder.batch_execute(&format!("REVOKE CREATE ON SCHEMA public FROM PUBLIC; DROP TABLE siglake_keepers; GRANT SELECT ON iceberg_tables TO {user}")).await.unwrap();
+        let said = format!("{:#}", Catalog::postgres(&as_user).reached().await.unwrap_err());
+        assert!(said.starts_with("ask the catalog at ") && said.contains("permission denied for table iceberg_namespace_properties") && !said.contains("schema"), "{said}");
+        assert_eq!(the_three(&holder).await, IN_PUBLIC[..2]);
+        holder.batch_execute(&format!("GRANT CREATE ON SCHEMA public TO {user}")).await.unwrap();
+        Catalog::postgres(&as_user).reached().await.unwrap();
+        assert_eq!(the_three(&holder).await, IN_PUBLIC);
+        holder.batch_execute(&format!("ALTER ROLE {user} SET search_path = nowhere")).await.unwrap();
+        let said = format!("{:#}", Catalog::postgres(&as_user).reached().await.unwrap_err());
+        assert!(said.starts_with("make the catalog's tables") && said.contains("no schema has been selected to create in"), "{said}");
+        assert_eq!(the_three(&holder).await, IN_PUBLIC);
+        drop(holder);
         drop_database(url, &own).await;
         crate::iceberg::tests::session(url).await.batch_execute(&format!("DROP ROLE {user}")).await.unwrap();
     }

@@ -3919,15 +3919,43 @@
     "name": "a-catalog-that-is-locked-is-made-anew",
     "file": "src/catalog.rs",
     "by": "core: whatever_is_asked_waits_for_a_lock_no_longer_than_it_may",
-    "old": "                if code_of(&missing) != Some(&SqlState::UNDEFINED_TABLE) {",
+    "old": "                if !denied && code_of(&missing) != Some(&SqlState::UNDEFINED_TABLE) {",
     "new": "                if missing.is::<Away>() {"
   },
   {
     "name": "a-denied-catalog-start-creates-tables",
     "file": "src/catalog.rs",
-    "by": "core: a_start_against_a_locked_or_denied_catalog_is_tried_again_and_told",
-    "old": "                if code_of(&missing) != Some(&SqlState::UNDEFINED_TABLE) {",
-    "new": "                if missing.is::<Away>() || waited_out(&missing) {"
+    "by": "core: a_role_with_a_schema_of_its_own_is_given_no_second_catalog",
+    "old": "                let may_make = match denied {",
+    "new": "                let may_make = match false {"
+  },
+  {
+    "name": "a-role-that-may-neither-read-nor-make-a-catalog-table-goes-on",
+    "file": "src/catalog.rs",
+    "by": "core: a_role_that_may_neither_read_nor_make_a_table_is_told_which",
+    "old": "                    Some(false) => return Err(missing).with_context(ask),",
+    "new": "                    Some(false) => {}"
+  },
+  {
+    "name": "a-missing-catalog-table-is-not-made-for-a-role-that-is-denied-another",
+    "file": "src/catalog.rs",
+    "by": "core: a_table_that_is_missing_is_made_for_a_role_that_may_not_read_another",
+    "old": "'CREATE') WHERE to_regclass('iceberg_tables') IS NOT NULL",
+    "new": "'CREATE') WHERE true OR to_regclass('iceberg_tables') IS NOT NULL"
+  },
+  {
+    "name": "a-role-that-may-not-read-a-catalog-table-is-told-of-the-schema",
+    "file": "src/catalog.rs",
+    "by": "core: a_table_that_is_missing_is_made_for_a_role_that_may_not_read_another",
+    "old": "                        if denied && tables.as_ref().is_err_and(",
+    "new": "                        if false && tables.as_ref().is_err_and("
+  },
+  {
+    "name": "a-role-that-may-make-tables-is-refused-for-one-it-may-not-read",
+    "file": "src/catalog.rs",
+    "by": "core: a_role_that_may_make_tables_goes_on_where_it_may_not_read_one",
+    "old": "                if !denied && code_of(&missing) != Some(&SqlState::UNDEFINED_TABLE) {",
+    "new": "                if code_of(&missing) != Some(&SqlState::UNDEFINED_TABLE) {"
   },
   {
     "name": "a-locked-start-is-told-as-away-within-the-pause",
@@ -3940,8 +3968,8 @@
     "name": "a-lock-wait-while-making-catalog-tables-is-not-told",
     "file": "src/catalog.rs",
     "by": "core: a_start_against_a_locked_or_denied_catalog_is_tried_again_and_told",
-    "old": "                told(made(|| answered(within, client.batch_execute(&create))).await, lock_wait).context(\"make the catalog's tables\")?;",
-    "new": "                made(|| answered(within, client.batch_execute(&create))).await.context(\"make the catalog's tables\")?;"
+    "old": "let tables = told(made(|| answered(within, client.batch_execute(&create))).await, lock_wait).context(",
+    "new": "let tables = made(|| answered(within, client.batch_execute(&create))).await.context("
   },
   {
     "name": "a-compactor-that-waited-for-a-lock-asks-twice",
