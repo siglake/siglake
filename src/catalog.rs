@@ -1076,7 +1076,8 @@ impl Catalog {
         // of time none tries: whoever asks then is told what it found. With
         // a database that takes a connection and says nothing each try is
         // seconds long, and the last of many waiting would wait for them
-        // all. One that refuses is known at once, and is tried each time.
+        // all. One that refuses is known at once, and is tried each time;
+        // one that answers that a table is locked is tried again as well.
         let last = *self.silent.lock().expect("the catalog's last try");
         if last.is_some_and(|at| at.elapsed() < TRY_AGAIN_AFTER) {
             return Err(anyhow::Error::new(Away::said(format!("the catalog at {} could not be reached a moment ago", without_password(url)))));
@@ -1096,11 +1097,13 @@ impl Catalog {
             let within = answers_within(lock_wait);
             let (there, create) = (bounded(THERE, lock_wait), bounded(CREATE, lock_wait));
             if let Err(missing) = answered(within, client.batch_execute(&there)).await {
-                // Nor where one of them is locked: it is there.
-                if missing.is::<Away>() || waited_out(&missing) {
+                // Only where one of them is missing: a role that may only
+                // read, a table that is locked, or a database that gave no
+                // answer is not asked to make anything.
+                if code_of(&missing) != Some(&SqlState::UNDEFINED_TABLE) {
                     return told(Err(missing), lock_wait).with_context(|| format!("ask the catalog at {}", without_password(url)));
                 }
-                made(|| answered(within, client.batch_execute(&create))).await.context("make the catalog's tables")?;
+                told(made(|| answered(within, client.batch_execute(&create))).await, lock_wait).context("make the catalog's tables")?;
             }
             anyhow::Ok(Arc::new(Connection { client, heard: Default::default() }))
         };
@@ -1111,7 +1114,10 @@ impl Catalog {
                 Ok(asked)
             }
             Err(err) => {
-                if began.elapsed() >= TRY_AGAIN_AFTER {
+                // Only a try that ran out of time without an answer holds back
+                // the next: a lock wait or other database error has answered.
+                let silent = err.chain().any(|cause| cause.is::<Away>() || cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut));
+                if silent && began.elapsed() >= TRY_AGAIN_AFTER {
                     *self.silent.lock().expect("the catalog's last try") = Some(std::time::Instant::now());
                 }
                 Err(err)
@@ -2673,6 +2679,61 @@ pub(crate) mod tests {
             Catalog::for_tests().reached().await.unwrap();
         }
         drop(listener);
+    }
+
+    /// In a real database, where `SIGLAKE_TEST_CATALOG` names one: a start
+    /// that waits out a lock for longer than `TRY_AGAIN_AFTER` is tried again
+    /// rather than refused as unreachable, a role that may not read the
+    /// tables is not asked to make them, and a lock wait while making them is
+    /// counted and told as one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_against_a_locked_or_denied_catalog_is_tried_again_and_told() {
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let (url, own) = (url.trim(), own_database(url.trim()).await);
+        // Longer than TRY_AGAIN_AFTER so a lock wait would hold back the next try if it set `silent`.
+        let lock_wait = Duration::from_millis(1100);
+        Catalog::postgres_waiting(&own, lock_wait).reached().await.unwrap();
+        let (holder, table) = (crate::iceberg::tests::session(&own).await, fresh("locked_start"));
+
+        // A lock wait on THERE is tried again after 500 ms (TriedAgain::EVERY), not refused as silent.
+        let catalog = Catalog::postgres_waiting(&own, lock_wait);
+        holder.batch_execute("BEGIN; LOCK TABLE iceberg_tables IN ACCESS EXCLUSIVE MODE").await.unwrap();
+        let before = locks_waited_out();
+        let first = catalog.current(&table).await.unwrap_err();
+        assert!(waited_out(&first) && locks_waited_out() > before && format!("{first:#}").contains("ask the catalog"), "{first:#}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let before = locks_waited_out();
+        let second = catalog.current(&table).await.unwrap_err();
+        assert!(waited_out(&second) && locks_waited_out() > before, "{second:#}");
+        holder.batch_execute("ROLLBACK").await.unwrap();
+        assert_eq!(catalog.current(&table).await.unwrap(), None);
+
+        // Permission denied on THERE does not fall through to CREATE.
+        let user = format!("reader_{}", uuid::Uuid::now_v7().simple());
+        let password = uuid::Uuid::now_v7().simple().to_string();
+        holder.batch_execute(&format!("CREATE ROLE {user} LOGIN PASSWORD '{password}'")).await.unwrap();
+        let place = own.split_once('@').map_or_else(|| own.split_once("://").unwrap().1, |(_, place)| place);
+        let denied = Catalog::postgres_waiting(&format!("postgres://{user}:{password}@{place}"), lock_wait).current(&table).await.unwrap_err();
+        let said = format!("{denied:#}");
+        assert!(code_of(&denied) == Some(&SqlState::INSUFFICIENT_PRIVILEGE) && said.contains("ask the catalog") && !said.contains("make the catalog's tables"), "{said}");
+
+        // A lock wait during CREATE is counted, told, and does not set `silent`.
+        holder.batch_execute("DROP TABLE siglake_keepers").await.unwrap();
+        holder.batch_execute("BEGIN; CREATE TABLE siglake_keepers (x int)").await.unwrap();
+        let creating = Catalog::postgres_waiting(&own, lock_wait);
+        let before = locks_waited_out();
+        let first = creating.current(&table).await.unwrap_err();
+        assert!(waited_out(&first) && locks_waited_out() > before && format!("{first:#}").contains("make the catalog's tables"), "{first:#}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let before = locks_waited_out();
+        let second = creating.current(&table).await.unwrap_err();
+        assert!(waited_out(&second) && locks_waited_out() > before, "{second:#}");
+        holder.batch_execute("ROLLBACK").await.unwrap();
+        assert_eq!(creating.current(&table).await.unwrap(), None);
+        drop(holder);
+
+        drop_database(url, &own).await;
+        crate::iceberg::tests::session(url).await.batch_execute(&format!("DROP ROLE {user}")).await.unwrap();
     }
 
     /// Over TLS, when the tests are given a database that speaks it:
