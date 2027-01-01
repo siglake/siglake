@@ -5246,8 +5246,8 @@ What the line can say, and what to do:
   then is in the changelog under 1.0.5 ("Not in it yet"). A start with the
   setting that cannot read its tokens or its limits, or make the file of
   `--stats-log`, whose directory has to be there before it, ends before it
-  forgets or deletes anything, and has made nothing. (In a run with no file of
-  tokens 1.0.5 had made the table by then.)
+  forgets or deletes anything, and has not made the table. (In a run with no
+  file of tokens 1.0.5 had made the table by then.)
 - **An earlier version.** Where a new table was made in the old one's place on
   purpose, and the program that says the line was left running from before that,
   run no command and kill nothing else: end that program and start it again
@@ -5429,10 +5429,10 @@ What the line can say, and what to do:
   read, before it finds its port taken: after the command they are in neither
   the table nor the log, and are lost unless they are sent again, as is said
   after step 6 below. To lose none of them, do not run the command, and start
-  the server again with its port free, with the setting or without (what was
-  committed after the earlier version is then out of the table, unless it is
-  sent again). A request whose rows the later version has, sent again after the
-  command, has them in the table twice.
+  the server again once what it ended with is put right (as its port free), with
+  the setting or without (what was committed after the earlier version is then
+  out of the table, unless it is sent again). A request whose rows the later
+  version has, sent again after the command, has them in the table twice.
 - **Another table under the name.** The line says that the catalog `names
   another table under the name …, which was made at …, after the one that this
   program has`, with the version, the rows and the metadata file of the old one,
