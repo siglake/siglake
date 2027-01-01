@@ -5381,6 +5381,13 @@
     "new": "                        lists_of_no_version(&store, &relative).await?;\n                        leaving().with_context(not)?;\n"
   },
   {
+    "name": "a-mismatched-index-forgets-requests-and-lists-before-failing",
+    "file": "src/iceberg.rs",
+    "by": "core: a_start_from_an_older_version_checks_its_index_before_changing_anything",
+    "old": "                        check_index(&state.doc, &store.url, &options).with_context(not)?;\n",
+    "new": ""
+  },
+  {
     "name": "a-commit-is-made-on-the-version-before-one-that-its-program-has-not-had",
     "file": "src/iceberg.rs",
     "by": "core: nothing_is_committed_on_the_version_held_where_a_later_one_was_made",
