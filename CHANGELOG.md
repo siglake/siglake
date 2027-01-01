@@ -59,8 +59,9 @@
   and `--retention-secs`, if any), before the servers are started. Or give the
   new table another place. Where a table was put back on purpose, by hand in
   the database, and nothing has been committed to it since, its next start may
-  be refused as well: `--go-on-from-older-version`, for one start, is the way
-  on.
+  be refused as well: `--go-on-from-older-version`, for one start and beside
+  the settings that the server always has, is the way on (what one that fails
+  leaves behind is under "Not in it yet").
 - **Where a table was made anew under an older release, upkeep now fails and
   says so.** It says that `the files of another table lie at ...`, with that
   one's newest version and rows and the command for each of the two ways, and
@@ -131,7 +132,8 @@
   request of that time that is sent again to this server is taken again. The
   start first sees that the earlier version is whole, and is refused where it
   is not. It is for every table that the server opens, for as long as it runs:
-  once they are open start it again without.
+  once they are open start it again without. A start that fails can have made
+  the choice all the same: see "Not in it yet".
 - **`siglake upkeep --of-another-table`** lets go of the files of a table over
   which a release before this one made another. It goes with `--orphan-secs`,
   and only this command has it.
@@ -262,10 +264,10 @@
   while it is so, a server with a log ends with status 1 and says how many rows
   are in the log and not in the table; one without a log waits, with its rows
   in memory. A compactor, `siglake upkeep` and the start of a server find the
-  later version by the table's list of files where that names it, and a start
-  is then refused. **A second server that has not read the later version is not
-  among them**: see "Not in it yet". What to do in each case is under "When the
-  catalog's database is put back" in
+  later version by the table's list of files where that names one of a higher
+  number than the catalog does, and a start is then refused. **A second server
+  that has not read the later version is not among them**: see "Not in it yet".
+  What to do in each case is under "When the catalog's database is put back" in
   [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back).
 
   It was seen with the programs themselves: the table's row was set back by
@@ -437,6 +439,10 @@
   finds the later version afterwards**: only a program that has that version
   still says so. If there is none, the rows committed in the later version are
   out of the table without a word, and upkeep deletes their files in time.
+  Where the second server is killed before it has written the list, the later
+  version's list is still there, and a start does not go by it either once the
+  two versions have the same number; nor, by the code, do a compactor and
+  upkeep.
 
   Every other commit looks for a later version first. A commit of rows does
   not: it would read that list, which can be megabytes, every few seconds.
@@ -464,10 +470,12 @@
   earlier version without a word.** They see that a later version was made by
   the table's list of files alone (`metadata/current.files.json.zst`). There is
   none where the server that made the later version was killed before it wrote
-  the list, and where the table has more than 200,000 files that are listed one
-  by one. It may also be damaged, or the store may refuse to give it out. **So
-  start nothing in order to see whether a table was put back**: ask `siglake
-  catalog where`, and look at the files, as the same section of the guide says.
+  the list, where the table has more than 200,000 files that are listed one by
+  one, and after some starts with `--go-on-from-older-version` or
+  `--make-over-old-files` (the next two entries). It may also be damaged, or the
+  store may refuse to give it out. **So start nothing in order to see whether a
+  table was put back**: ask `siglake catalog where`, and look at the files, as
+  the same section of the guide says.
 
   What else is left of the two mends of a catalog that was put back, all of it
   by the code:
@@ -484,7 +492,9 @@
   - What a program asks before a try at a commit, and before a delete, it asks
     a moment before. Where the catalog is put back in between, that one try or
     that one delete, of a thousand files at the most, goes by what was so until
-    then.
+    then. A start with `--make-over-old-files` or `--go-on-from-older-version`
+    asks before it forgets the requests and deletes the lists, and not again in
+    between: see the entry below on a table that comes back.
   - A program of an older release beside goes on as it did.
   - `--make-over-old-files` or `--go-on-from-older-version` that is left in a
     server's settings does its work again the next time, without a refusal. And
@@ -495,6 +505,106 @@
     hundred versions on the earlier line takes those for the table's.
   - A server without a log that is killed while it waits loses the rows it has.
   - A place whose metadata files are all gone is not known for a table's.
+- **A start with `--go-on-from-older-version` that fails can have made the
+  choice all the same.** It leaves out the later versions before it has looked
+  at everything else it needs. Once it has said that the table `is gone on with
+  from version ...`, the choice is made, also where it then ends with status 1:
+  because `--index` asks for other indexes than the table has (`the table at ...
+  was created with ...`), or because another program has its port. The requests
+  that it had committed are forgotten then, and the list by which a start sees
+  the later version is deleted. **No row is lost by that alone.** But the next
+  start goes on from the earlier version without a word, and one with the
+  setting says that `no later version ... was made`, which is not so. If the
+  earlier version is meant, put right what the start ended with and start it
+  again.
+
+  If the later one is wanted after all, start nothing, and keep whatever starts
+  the server again from doing it: a start commits on the earlier version, and
+  its upkeep deletes the later one's files in time. Ask `siglake catalog where`,
+  and hold the version that it names against the one in the line `is gone on
+  with from version ...` of the first such start (a start after it does not say
+  that line).
+
+  - **It is that one.** Run the `siglake catalog point` that the refusal before
+    had named, which writes the list again, and then start the server. (Where
+    there was no refusal, or its line is gone, step 3 of the steps by hand in
+    the guide finds the file.)
+  - **It is a later one, and the command was not run.** Take it that the start
+    committed rows of its log on the earlier version before it ended, as one
+    does whose log takes longer than five seconds to read: it commits every five
+    seconds while it reads, and asks for its port only after that. (By the code
+    one that `--index` ended has not read its log yet.) No command puts the two
+    lines of versions together, so choose:
+    - **To keep the rows of the log, do not run the command.** Free the port and
+      start the server again, with the setting or without. In a run with a log
+      of 60,000,070 rows, which took 24 seconds to read, all of them were in the
+      table then. What was committed after the earlier version is out of it,
+      unless it is sent again (the start has forgotten those requests, so they
+      are taken).
+    - **To keep the later version, run the command.** What the start committed
+      is then in neither the table nor the log: 47,493,626 rows in that run.
+      They are lost unless they are sent again, and for ten to twenty minutes
+      the server answers them as taken and does not take them, unless the
+      directory `seen` in its log directory is deleted first (the guide says
+      when).
+  - **The command was run already**, and no program of the table was at work
+    then or has been started since: it can be taken back. Run it once more with
+    the file that it printed as `before`, and choose as above.
+
+  A request whose rows the later version has, sent again after the command, has
+  them in the table twice: what the server would have known of it for ten to
+  twenty minutes is gone. (1.0.4 has no such setting, and by its code no start
+  of it deletes what the server remembers of its requests before its time.)
+
+  So give that start the settings that the server always has and this one beside
+  them, and see that nothing else has its port. By the code a start with
+  `--make-over-old-files` that fails after it has said that the table `is made
+  anew` has made it, too.
+- **A table that comes back to its catalog while a start with
+  `--make-over-old-files` is at work can lose its list, and loses the memory of
+  its requests.** Such a start forgets the requests and deletes the old table's
+  lists, and then makes the new one. Where the catalog has the table again by
+  then, by `siglake catalog point` or a restore that was still under way, the
+  start says `nothing is made` and opens the table at the version that the
+  catalog names. Where that is the last one, every row is there. **Where a
+  restore brought an earlier one, the start goes on from that without a word**,
+  by the code: it has deleted the list that it would have seen it by. In both
+  cases a request whose rows are in that version has them there twice if it is
+  sent again, and until the next commit, an orderly stop or, by the code,
+  upkeep's next look has written the list again, a catalog that is put back is
+  not noticed by a start. (`siglake catalog point` writes the list itself at its
+  end: in a run with it the list was there, and only the requests were
+  forgotten.) The time for it is that of the deletes: well under a second with a
+  few lists on a disk, and by the code one request for each list in a bucket. By
+  the code `siglake create-table` with that setting can lose the list in the
+  same way; it forgets no request. With `--retention-secs` it also writes that
+  on the table that came back, and prints `"made":true`: in a run the rows older
+  than that had left the table after the next looks of upkeep (they are ten
+  minutes apart by default, and the next can be due at once), and stayed where
+  `siglake retention` had set back what the table had before, ahead of that look
+  (`--as-told` where it had said nothing). (By its code 1.0.4, which made such a
+  table anew without being asked, opened one that came back with its list and
+  its requests.)
+
+  With `--go-on-from-older-version` there is such a time too, and by the code it
+  is longer: the start also lists every file of the table in it. Where the
+  catalog comes to name the later version in that time, the start says that the
+  table `is gone on with from version ...` all the same, and has forgotten the
+  requests and deleted the lists. In a run such a server ended with status 1 at
+  its first commit of rows (`... bears another record of the log ...`), with
+  those rows in its log, and the start after it put them in and wrote the list;
+  a request from before that was sent again had its rows in the table twice.
+
+  So change nothing in the catalog while such a start is at work. Where it was
+  so, ask `siglake catalog where`, and see by step 3 of the steps by hand in the
+  guide whether that is the last version that was made. Where it is, stop the
+  server in order and start it again without the setting: the stop writes the
+  list, or, where the server ends with status 1 at it, the next start's first
+  commit does. Where it is an earlier one (and not the one that
+  `--go-on-from-older-version` was to go on from), the catalog was put back and
+  nothing has seen it: go by those steps from the first. Nothing brings back
+  what the server knew of the requests: what was answered before that start is
+  not to be sent again.
 - **A table that a copy of the catalog's database that lags has left without
   its newest list is not mended by this release.** The program no longer
   deletes that list, and copying the two files by hand, as 1.0.4 says under

@@ -5115,7 +5115,10 @@ the catalog `names another table under the name` has none: "Another table under
 the name", below, has what to do.) **Run that command before anything is
 restarted**, but not where the program that says the line was left running from
 before a new table was made in the old one's place on purpose: there it puts the
-old one back and leaves out every row of the new one. Where a table has more
+old one back and leaves out every row of the new one. Nor where a start with
+`--go-on-from-older-version` was made since the database was put back, also one
+that failed: read "An earlier version" below to its end first, since the command
+can take out of the table what that start has committed. Where a table has more
 than one server, read "An earlier version" below before it: the last version can
 be a later one than the line has, one of a release before 1.0.5 has to be killed
 first, and one of this release may say a line after it whose command is not to
@@ -5220,6 +5223,13 @@ What the line can say, and what to do:
   directory `seen` in its log directory for that table
   (`<wal-dir>/tables/<namespace.table>/seen`, or `<wal-dir>/seen` for a server's
   own), and only then start it. While it runs, to delete that does not help.
+
+  The start with `--make-over-old-files` forgets the requests, and deletes the
+  old table's lists of files, before the new table is made. So change nothing in
+  the catalog while it is at work: where the catalog has the old table again by
+  then, the start says `nothing is made` and goes on with that one, without the
+  memory of its requests and, it can be, without its list of files. What to do
+  then is in the changelog under 1.0.5 ("Not in it yet").
 - **An earlier version.** Where a new table was made in the old one's place on
   purpose, and the program that says the line was left running from before that,
   run no command and kill nothing else: end that program and start it again
@@ -5231,7 +5241,10 @@ What the line can say, and what to do:
   Then see which version was the last before the database was put back, as the
   next paragraph says, and **run the command for that one at once, with the
   servers of this release at work, and start none before it.** It is `siglake
-  catalog point` here too.
+  catalog point` here too. Where a start with `--go-on-from-older-version` was
+  made since the database was put back, also one that failed, read this part to
+  its end before any command is run: the command can take out of the table what
+  that start has committed.
 
   **The last version can be a later one than a line has.** Each program names
   the one that it made or read last itself. Another can have made a later one
@@ -5271,12 +5284,15 @@ What the line can say, and what to do:
   What a server takes meanwhile is in its log; one that has no log waits with
   its rows in memory, also when it is told to stop: do not kill it before. A
   compactor finds the later version by itself before it commits, where it has
-  had it or the table's list of files is still of it.
+  had it, or the table's list of files is still of it and that version's number
+  is higher than the one that the catalog names.
 
   **A second server of the same table may not have read the later version, and
   then commits rows on the earlier one** without a word. With the first such
   commit the list by which it, its upkeep or a start would see the later version
-  is gone: only a program that has that version still says so. What the second
+  is gone (or, where that server is killed before it has written its own, is
+  there, but nothing goes by it any more once the two versions have the same
+  number): only a program that has that version still says so. What the second
   server commits before the command is out of the table after it, so do not wait
   to see whether it says the line. Do not kill it either: what it has not
   committed is in its log, and where something starts it again before the
@@ -5307,7 +5323,8 @@ What the line can say, and what to do:
   first. A server that was stopped before the command with rows that are not in
   the table ended with status 1 and has them in its log: start it, or any other,
   only once the command was run. Before it a start is refused where the list is
-  still of the later version of the same table, and only there.
+  still of the later version of the same table and that version's number is
+  higher than the one that the catalog names, and only there.
 
   **In Kubernetes** a killed server is started again in its pod within seconds,
   and a pod that is deleted or scaled away is told to stop first, and then
@@ -5335,35 +5352,54 @@ What the line can say, and what to do:
 
   A request whose rows are out of the table now is still answered as taken by
   the server that took it, and is not taken: neither the command nor a start
-  changes that for ten to twenty minutes. Where such rows are to be sent again,
-  the time for it is between the stop and the start of that server: delete the
-  directory `seen` in its log directory then (`<wal-dir>/seen`, or
-  `<wal-dir>/tables/<namespace.table>/seen`). Of a second server those are the
-  requests that it took from shortly before the database was put back until the
-  command, but for what its log still held: that it knows after its start, and
-  does not take twice. Two other ways, and what would be in the table twice, are
-  said after step 6 below.
+  changes that for ten to twenty minutes (a start that leaves later versions out
+  by `--go-on-from-older-version`, or makes a table anew by
+  `--make-over-old-files`, forgets its requests, also where it then fails; one
+  that finds nothing to leave out or to make does not). Where such rows are to
+  be sent again, the time for it is between the stop and the start of that
+  server: delete the directory `seen` in its log directory then
+  (`<wal-dir>/seen`, or `<wal-dir>/tables/<namespace.table>/seen`). Of a second
+  server those are the requests that it took from shortly before the database
+  was put back until the command, but for what its log still held: that it knows
+  after its start, and does not take twice. Two other ways, and what would be in
+  the table twice, are said after step 6 below.
 
   Where the earlier version is the one to keep, first run the command for each
   table that is to go forward. Then stop every program that writes the others
-  (one without a log as above), and only then start their server with
-  `--go-on-from-older-version`. That is for every table the server opens, for as
-  long as it runs: once the tables are open take the setting out and start the
-  server once more. What was committed after the earlier version is out of the
-  table then, and cannot be had back once upkeep has deleted its files. Start
-  every reader of the table again here too. The requests that the server had
-  committed are forgotten, so that one that is sent again is taken. Another
-  server of the same table still remembers its own: delete the directory `seen`
-  in its log directory before it starts (`<wal-dir>/seen`, or
-  `<wal-dir>/tables/<namespace.table>/seen`).
+  (one without a log as above), and only then start their server, with the
+  settings that it always has and `--go-on-from-older-version`, and with its
+  port free: a start that fails can have made the choice all the same (below).
+  Change nothing in the catalog while it starts. The setting is for every table
+  the server opens, for as long as it runs: once the tables are open take the
+  setting out and start the server once more. What was committed after the
+  earlier version is out of the table then, and cannot be had back once upkeep
+  has deleted its files. Start every reader of the table again here too. The
+  requests that the server had committed are forgotten, so that one that is sent
+  again is taken. Another server of the same table still remembers its own:
+  delete the directory `seen` in its log directory before it starts
+  (`<wal-dir>/seen`, or `<wal-dir>/tables/<namespace.table>/seen`).
 
   A start with that setting which ends with `--go-on-from-older-version is
   given, and the table … is not gone on with …: nothing is changed` has left
-  nothing out. One that ends with `delete …` had begun: start it once more
-  with the setting, which may find nothing left to leave out and says so then.
-  And one that was ended before it said that the table `is gone on with` may
-  have forgotten the requests already. If the table is put forward after all,
-  a request of before that is sent again has its rows in the table twice.
+  nothing out. One that ends with `delete …` had begun: start it once more with
+  the setting, which may find nothing left to leave out and says so then. And
+  one that was ended before it said that the table `is gone on with` may have
+  forgotten the requests already. One that said so and then ended with another
+  error, as where `--index` is not the table's or its port is taken, has done
+  all of it: the next start goes on from the earlier version, with the setting
+  or without. With it the start says that `no later version … was made`, which
+  is then not so. If the table is to be put forward after all, start nothing
+  first, and keep whatever starts the server again from doing it. Ask `siglake
+  catalog where`. Where it names a later version than the one in the line `is
+  gone on with from version …` of the first such start, take it that the start
+  committed rows of its log there before it ended, as one does whose log takes
+  longer than five seconds to read, before it finds its port taken: after the
+  command they are in neither the table nor the log, and are lost unless they
+  are sent again, as is said after step 6 below. To lose none of them, do not
+  run the command, and start the server again with its port free, with the
+  setting or without (what was committed after the earlier version is then out
+  of the table, unless it is sent again). A request whose rows the later version
+  has, sent again after the command, has them in the table twice.
 - **Another table under the name.** The line says that the catalog `names
   another table under the name …, which was made at …, after the one that this
   program has`, with the version, the rows and the metadata file of the old one,
@@ -5498,12 +5534,14 @@ What the line can say, and what to do:
 
 **What is not seen.** A start sees an earlier version by one file alone, the
 list `metadata/current.files.json.zst`. Where the server was killed between its
-last commit and that list, where the list is damaged or may not be read, or
-where the table has more than 200,000 files listed one by one, for which none is
-written, a start goes on from the earlier version without a word, and so do a
-compactor and upkeep. The other is a second server's commit of rows, above.
-Then, and for a version that `siglake catalog point` refuses, go by the steps
-below.
+last commit and that list, where the list is damaged or may not be read, where a
+start with `--go-on-from-older-version` or `--make-over-old-files` has deleted
+it (what is written there after that is of the version that the catalog names
+then), or where the table has more than 200,000 files listed one by one, for
+which none is written, a start goes on from the earlier version without a word,
+and so do a compactor and upkeep. The other is a second server's commit of rows,
+above. Then, and for a version that `siglake catalog point` refuses, go by the
+steps below.
 
 A third is a table that was made anew on purpose, where the database was put
 back to before that: the catalog names the old table again, and a start, a
@@ -5714,10 +5752,13 @@ what does the harm. So look before anything is started on such a database:
 A request that a sender sends again to the same server is answered as taken
 before (`its rows are in the table once`), and is not taken, though its rows are
 out of the table now ("Requests sent again"). Neither `siglake catalog point`
-nor a start of the server changes that: it knows a request for ten to twenty
-minutes from when it took it or, once it was started again, from when the rows
-were committed or read back from its log. (A server with `--no-wal` knows none
-after a start.) Where rows are to be sent again, there are three ways:
+nor a start of the server changes that: the server knows a request for ten to
+twenty minutes from when it took it or, once it was started again, from when the
+rows were committed or read back from its log. (A server with `--no-wal` knows
+none after a start, and a start that leaves later versions out by
+`--go-on-from-older-version`, or makes a table anew by `--make-over-old-files`,
+forgets those of that table.) Where rows are to be sent again, there are three
+ways:
 
 - **To another server of the table**, which did not take them the first time. It
   takes them at once. It takes those as well that the first server still has in
