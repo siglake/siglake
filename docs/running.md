@@ -2765,7 +2765,7 @@ release, a clock of another time, not reached).
   its own part with all of its threads, and an answer is as late as its last
   part: a question that is bound by processors and not by the store gains
   little by few readers of few processors. Of 114 timed questions over a
-  billion rows, the 86 that were asked in parts then took 11.8 s in all of one
+  billion rows, the 86 that were then asked in parts took 11.8 s in all of one
   reader of five processors, 11.6 s of three such with two threads for
   parts, which is the half, and 9.7 s with five: at the half, three small
   readers gain next to nothing by parts. What the peers' own askers
@@ -2867,10 +2867,14 @@ release, a clock of another time, not reached).
 
 A small count, one that comes to less than `--parts-from-mib` by its own time,
 stays with the reader that was asked, and the others are left free for what
-else they are asked. That is a choice and not a gain in speed: in parts many
-of these counts would be answered sooner, with eight readers some in about a
+else they are asked. That is a choice, and a gain in speed for some of them
+alone. Asked again, counts by service and by the minute over one to 64 files of
+5 MB, one after another, were sooner so with two, four and eight readers; and
+of 40 counts of the records in the first table below, 35 were with two readers,
+23 with four and one with eight, each by more than single starts lay apart. In
+parts many others would be answered sooner, with eight readers some in about a
 quarter of the time, and each would take some of every reader's time for it.
-What the other readers' askers gain was not measured for these counts; what
+What askers of other questions gain at the other readers was not measured; what
 they pay beside the parts of a large question
 [was](#what-it-costs-and-what-is-not-known-of-it). Through 1.0.5 a count by
 one column or by a stretch of time was asked in parts wherever its table came
@@ -2996,11 +3000,12 @@ files on a local disk, made 3,672 requests for them, and 2,298 in parts. It
 then keeps all of that, where in parts it keeps its own files' share; how much
 that is was not measured.
 
-**To have the speed instead**, set `--parts-from-mib` lower than what the count
-comes to, which is the part of each file that lies in its time. The counts
-that lose the most come to little: in the first table above an hour over 369
-files that no merge has touched comes to 31 MiB and ten hours over 459 to 299,
-where the one by scope over 16 large files comes to 933. An example, and not a
+**To have the speed instead**, where the tables above have parts the sooner,
+set `--parts-from-mib` lower than what the count comes to, which is the part of
+each file that lies in its time. The counts that lose the most come to little:
+in the first table above an hour over 369 files that no merge has touched comes
+to 31 MiB and ten hours over 459 to 299, where the one by scope over 16 large
+files comes to 933. An example, and not a
 number to set: on the other machine, at 200, ten hours by the minute over its
 466 files went in parts, and took eight readers of two threads 38 ms asked
 again, as it takes them in parts, where one of them had taken 89. At the same
@@ -3008,10 +3013,15 @@ again, as it takes them in parts, where one of them had taken 89. At the same
 is a table's own.
 
 The number holds for every other question as well: at 200 each that is
-forecast to read 200 MiB or more is asked of every reader, if it can be. So no
-number brings back what 1.0.5 did with these counts and leaves the rest as
-they are. 0 asks every question in parts that can be, however small, but for
-the counts that `--parts-from-files` leaves to this reader.
+forecast to read 200 MiB or more is asked of every reader, if it can be and
+`--parts-from-files` does not leave it to the asked one. So no number brings
+back what 1.0.5 did with these counts and leaves the rest as they are. 0 asks
+every question in parts that can be, however small, but for those that
+`--parts-from-files` leaves to the asked reader. What that costs askers of
+short questions was tried once: 90 of them, at three readers on one machine and
+with the threads for parts that are the default, had nine tenths of the answers
+they have without peers ([what it
+costs](#what-it-costs-and-what-is-not-known-of-it)).
 
 **What cannot be seen yet.** No answer and nothing at `/metrics` says what a
 count comes to. An answer's `stats` say `"one_reader": "reads_little"` where a
