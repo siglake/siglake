@@ -305,35 +305,7 @@ pub fn spawn_committer(
                 false => rt.block_on(Table::open_or_create_once_let(store.clone(), options, &mut leaving)),
             }?;
             // A reader takes the table's word for what its indexes hold.
-            if table.index_positions() != cfg.positions {
-                anyhow::bail!(
-                    "the table at {} was created {} positions in its indexes, and --index asks for files {} them",
-                    store.url,
-                    if table.index_positions() { "with" } else { "without" },
-                    if cfg.positions { "with" } else { "without" }
-                );
-            }
-            // Whoever writes a table writes its words as it was made to hold them.
-            if let (Some(said), Some(asked)) = (table.index_said(), cfg.index) {
-                if said.any_script != asked.any_script {
-                    let words = |any_script: bool| if any_script { "letters and digits of any script" } else { "ASCII letters and digits" };
-                    anyhow::bail!(
-                        "the table at {} was made with words of {} in its indexes, and this server would write them of {}: it is written as it was made by a server of several tables (--tables-root)",
-                        store.url,
-                        words(said.any_script),
-                        words(asked.any_script)
-                    );
-                }
-            }
-            let wanted: Vec<String> = crate::index::indexed_fields(cfg.shape, cfg.fields, cfg.minutes, cfg.attributes).iter().map(|name| name.to_string()).collect();
-            if table.index_fields() != wanted {
-                anyhow::bail!(
-                    "the table at {} was created with the values of [{}] in its indexes, and --index asks for files with [{}]",
-                    store.url,
-                    table.index_fields().join(", "),
-                    wanted.join(", ")
-                );
-            }
+            table.check_index(&options)?;
             eprintln!("iceberg table {} at metadata version {}, {} rows", store.url, table.version(), table.total_rows());
             // With upkeep, a snapshot leaves the metadata once another has
             // stood in its place for the grace period: only then may what

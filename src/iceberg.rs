@@ -2438,6 +2438,46 @@ fn index_fields(doc: &Value) -> Vec<String> {
     names.split(',').filter(|name| !name.is_empty()).map(str::to_string).collect()
 }
 
+fn index_said(doc: &Value) -> Option<crate::index::IndexSet> {
+    doc["properties"][INDEX_LIST_PROPERTY].as_str().and_then(|list| list.parse().ok())
+}
+
+/// Check that the table's index properties match what `options` would write.
+fn check_index(doc: &Value, url: &str, options: &TableOptions) -> Result<()> {
+    let positions = index_positions(doc);
+    if positions != options.positions {
+        bail!(
+            "the table at {} was created {} positions in its indexes, and --index asks for files {} them",
+            url,
+            if positions { "with" } else { "without" },
+            if options.positions { "with" } else { "without" }
+        );
+    }
+    // Whoever writes a table writes its words as it was made to hold them.
+    if let (Some(said), Some(asked)) = (index_said(doc), options.index) {
+        if said.any_script != asked.any_script {
+            let words = |any_script: bool| if any_script { "letters and digits of any script" } else { "ASCII letters and digits" };
+            bail!(
+                "the table at {} was made with words of {} in its indexes, and this server would write them of {}: it is written as it was made by a server of several tables (--tables-root)",
+                url,
+                words(said.any_script),
+                words(asked.any_script)
+            );
+        }
+    }
+    let have = index_fields(doc);
+    let wanted: Vec<String> = crate::index::indexed_fields(options.shape, options.fields, options.minutes, options.attributes).iter().map(|name| name.to_string()).collect();
+    if have != wanted {
+        bail!(
+            "the table at {} was created with the values of [{}] in its indexes, and --index asks for files with [{}]",
+            url,
+            have.join(", "),
+            wanted.join(", ")
+        );
+    }
+    Ok(())
+}
+
 /// The table property that names the table's term packs, see [`crate::pack`]:
 /// a JSON list of [`PackRef`]s. A pack says which index files it was
 /// gathered from, so one that has fallen behind the table is still right
@@ -2893,12 +2933,13 @@ impl Table {
                         if let Some(other) = pointer.catalog.another_at(&pointer.table, &store.url).await.with_context(not)? {
                             return Err(anyhow!("the catalog at {} has the table at {} as {other} too: one table is not kept under two names", pointer.catalog.place(), store.url).context(not()));
                         }
+                        check_index(&state.doc, &store.url, &options).with_context(not)?;
                         whole_at(&store, &relative).await.with_context(not)?;
                         leaving().with_context(not)?;
                         lists_of_no_version(&store, &relative).await?;
                         eprintln!("the table {} is gone on with from version {}, as --go-on-from-older-version says, without what the versions after it had, up to {}: upkeep deletes the files that only they name", pointer.table, state.version, later.version);
                     } else if from_older {
-                        eprintln!("--go-on-from-older-version is given, and no later version of the table {} was made than the catalog names: nothing is left out. With that setting left in place the table is gone on with from an older version the next time that its catalog names one, without the rows committed since", pointer.table);
+                        eprintln!("--go-on-from-older-version is given, and no later version of the table {} is known from its list of files: nothing is left out. A later version whose list is missing is not seen here. With that setting left in place the table is gone on with from an older version the next time that its catalog names one, without the rows committed since", pointer.table);
                     }
                 }
                 if over_old && store.pointer.is_some() {
@@ -3521,7 +3562,12 @@ impl Table {
     /// says ([`INDEX_LIST_PROPERTY`]): what whoever writes rows of the
     /// table again builds for them.
     pub fn index_said(&self) -> Option<crate::index::IndexSet> {
-        self.state.doc["properties"][INDEX_LIST_PROPERTY].as_str().and_then(|list| list.parse().ok())
+        index_said(&self.state.doc)
+    }
+
+    /// Check that this table's index properties match what `options` would write.
+    pub(crate) fn check_index(&self, options: &TableOptions) -> Result<()> {
+        check_index(&self.state.doc, &self.store.url, options)
     }
 
     /// Write down how long the table keeps its rows, in a commit of its own
@@ -10478,6 +10524,59 @@ pub(crate) mod tests {
         assert_eq!(open(false).await.unwrap().total_rows(), 150);
         assert!(catalog.swap(&name, Some(&at), &before).await.unwrap());
         assert_eq!(said_set_back(open(false).await.err()), says(&way), "the list is still that of the version made since");
+        assert!(catalog.forget(&name).await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `--go-on-from-older-version` checks positions, fields, and index words
+    /// before forgetting remembered requests or deleting later file lists, so
+    /// a mismatched start leaves everything unchanged and a plain start is
+    /// still refused afterwards.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_start_from_an_older_version_checks_its_index_before_changing_anything() {
+        let (dir, store, catalog, name) = cataloged();
+        let created = TableOptions {
+            positions: false,
+            fields: false,
+            index: Some(crate::index::IndexSet { seg3: true, any_script: false, ..Default::default() }),
+            ..TableOptions::default()
+        };
+        let mut table = Table::open_or_create(store.clone(), created).await.unwrap();
+        for (n, tens) in [(1, 7), (2, 5), (3, 3)] {
+            table.append(&[there(&store, &format!("f{n}"), tens).await], Some(&delta(tens, "a"))).await.unwrap();
+        }
+        let (at, before) = (catalog.current(&name).await.unwrap().unwrap(), named_before(&table, 2));
+        assert!(catalog.swap(&name, Some(&at), &before).await.unwrap());
+
+        let mismatches = [
+            (TableOptions { positions: true, from_older: true, ..created }, "positions in its indexes"),
+            (TableOptions { fields: true, from_older: true, ..created }, "values of ["),
+            (
+                TableOptions {
+                    index: Some(crate::index::IndexSet { seg3: true, any_script: true, ..Default::default() }),
+                    from_older: true,
+                    ..created
+                },
+                "words of ",
+            ),
+        ];
+        for (options, why) in mismatches {
+            let (files, mut left) = (all_under(&dir), false);
+            let mut leaving = || {
+                left = true;
+                Ok(())
+            };
+            let err = Table::open_or_create_and(store.clone(), options, &mut leaving).await.err().unwrap();
+            let said = format!("{err:#}");
+            assert!(said.contains("nothing is changed") && said.contains(why), "{said}");
+            assert!(!left, "leaving() ran before index check for {why}");
+            assert!(all_under(&dir) == files, "files changed before index check for {why}");
+            assert!(dir.join("metadata/current.files.json.zst").exists());
+            assert!(dir.join("metadata/v4.files.json.zst").exists());
+
+            let plain = Table::open_or_create(store.clone(), created).await.err().unwrap();
+            assert!(plain.is::<SetBack>(), "{plain:#}");
+        }
         assert!(catalog.forget(&name).await.unwrap());
         std::fs::remove_dir_all(&dir).ok();
     }
