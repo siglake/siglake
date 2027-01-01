@@ -5243,7 +5243,11 @@ What the line can say, and what to do:
   the catalog while it is at work: where the catalog has the old table again by
   then, the start says `nothing is made` and goes on with that one, without the
   memory of its requests and, it can be, without its list of files. What to do
-  then is in the changelog under 1.0.5 ("Not in it yet").
+  then is in the changelog under 1.0.5 ("Not in it yet"). A start with the
+  setting that cannot read its tokens or its limits, or make the file of
+  `--stats-log`, whose directory has to be there before it, ends before it
+  forgets or deletes anything, and has made nothing. (In a run with no file of
+  tokens 1.0.5 had made the table by then.)
 - **An earlier version.** Where a new table was made in the old one's place on
   purpose, and the program that says the line was left running from before that,
   run no command and kill nothing else: end that program and start it again
@@ -5395,34 +5399,40 @@ What the line can say, and what to do:
 
   A start with that setting which ends with `--go-on-from-older-version is
   given, and the table … is not gone on with …: nothing is changed` has left
-  nothing of that table out: so it is where `--index` is not the table's. Nor
-  has one that cannot read the tokens or the limits that it was given, or make
-  the file of `--stats-log`: it ends with `read the tokens at …`, `read the
-  limits at …` (without `read` where the file is there and does not parse) or
-  `create …`, before it opens a table. Put that right and start it once more
-  with the setting, or, where the table is to be put forward after all, run the
-  command. (A start of 1.0.5 that ended for one of these four had left the later
-  versions out first: there go by the next lines.)
+  nothing of that table out: so it is where `--index` is not the table's. (A
+  server of several tables says `is gone on with` of each that it has gone on
+  with: look for the others.) Nor has one that cannot read the tokens or the
+  limits that it was given, or make the file of `--stats-log` (its counters),
+  whose directory has to be there before this start: it ends with `read the
+  tokens at …`, `read the limits at …` (without `read` where the file is there
+  and does not parse) or `create` and the name of that file, before it opens a
+  table. Put that right and start it once more with the setting, or, where the
+  table is to be put forward after all, run the command. Where the start had
+  said that a table `is gone on with`, go by the next lines, whatever it ended
+  with. (A start of 1.0.5 that ended for one of these four had left the later
+  versions out first: go by the next lines there too.)
 
   One that ends with `delete …` had begun: start it once more with the setting,
   which may find nothing left to leave out and says so then. And one that was
   ended before it said that the table `is gone on with` may have forgotten the
   requests already. One that said so and then ended with another error, as where
-  its port is taken, has done all of it: the next start goes on from the earlier
-  version, with the setting or without. With it the start says that no later
-  version `is known from its list of files`, since the one before it has deleted
-  that list. If the table is to be put forward after all, start nothing first,
-  and keep whatever starts the server again from doing it. Ask `siglake catalog
-  where`. Where it names a later version than the one in the line `is gone on
-  with from version …` of the first such start, take it that the start committed
-  rows of its log there before it ended, as one does whose log takes longer than
-  five seconds to read, before it finds its port taken: after the command they
-  are in neither the table nor the log, and are lost unless they are sent again,
-  as is said after step 6 below. To lose none of them, do not run the command,
-  and start the server again with its port free, with the setting or without
-  (what was committed after the earlier version is then out of the table, unless
-  it is sent again). A request whose rows the later version has, sent again
-  after the command, has them in the table twice.
+  its port is taken, where its log is damaged and it has `--wal-stop-at-damage`,
+  or where another table of the same server cannot be opened (`opening the table
+  …`), has done all of it: the next start goes on from the earlier version, with
+  the setting or without. With it the start says that no later version `is known
+  from its list of files`, since the one before it has deleted that list. If the
+  table is to be put forward after all, start nothing first, and keep whatever
+  starts the server again from doing it. Ask `siglake catalog where`. Where it
+  names a later version than the one in the line `is gone on with from version
+  …` of the first such start, take it that the start committed rows of its log
+  there before it ended, as one does whose log takes longer than five seconds to
+  read, before it finds its port taken: after the command they are in neither
+  the table nor the log, and are lost unless they are sent again, as is said
+  after step 6 below. To lose none of them, do not run the command, and start
+  the server again with its port free, with the setting or without (what was
+  committed after the earlier version is then out of the table, unless it is
+  sent again). A request whose rows the later version has, sent again after the
+  command, has them in the table twice.
 - **Another table under the name.** The line says that the catalog `names
   another table under the name …, which was made at …, after the one that this
   program has`, with the version, the rows and the metadata file of the old one,

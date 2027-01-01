@@ -94,24 +94,29 @@
   version without a word. Now it looks at all four first. In runs on a table
   that was set back by two versions, one start for each of the four, no file of
   the table or of the server's log had changed after it but the one that has the
-  number of the process. A start without the setting was refused after them as
-  before them, and one with the setting and nothing wrong went on from the
-  earlier version. The check of `--index` was contributed in pull request #31.
+  number of the process. A start without the setting was still refused after
+  them, and one with the setting and nothing wrong went on from the earlier
+  version. The check of `--index` was contributed in pull request #31.
 
   With it: a start with `--make-over-old-files` whose file of tokens could not
   be read had made the table anew by then, and now has not, in a run of each
-  release. What an earlier run wrote to the file of `--stats-log` is taken away
-  once the tables are open, as before, so a start that is refused leaves it.
-  Where there is no such file yet, a start that is refused can leave an empty
-  one. And a start with `--go-on-from-older-version` that finds no later version
-  says now that none `is known from its list of files`, and when it does not see
-  one. 1.0.5 said that none `was made`, which it cannot know.
+  release. With either of the two settings the directory of the file of
+  `--stats-log` has to be there before the start, also where the making of the
+  table would make it. Any other start looks at the three files once its tables
+  are open, as before. What an earlier run wrote to the file of `--stats-log` is
+  taken away once the tables are open, as before: so a start that ends before
+  that leaves it, and one that finds its port taken does not, as a run showed.
+  Where there is no such file yet, a start with either setting that is refused
+  can leave an empty one. And a start with `--go-on-from-older-version` that
+  finds no later version says now that none `is known from its list of files`,
+  and in which cases it does not see one. 1.0.5 said that none `was made`, which
+  it cannot know.
 
   **Not mended: a start that ends later has still made the choice.** So it is
-  where another program has its port, as a run of this release showed, and by
-  the code where its log is damaged and it has `--wal-stop-at-damage`, and where
-  another table of the same server cannot be opened. What to do then is in that
-  entry of 1.0.5, and under "When the catalog's database is put back" in
+  where another program has its port, where its log is damaged and it has
+  `--wal-stop-at-damage`, and where another table of the same server cannot be
+  opened, as runs of this release showed. What to do then is in that entry of
+  1.0.5, and under "When the catalog's database is put back" in
   [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back). Nor
   are the two others of issue #30: a table that comes back to its catalog while
   such a start, or one with `--make-over-old-files`, is at work, and a list of
