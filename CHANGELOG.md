@@ -532,6 +532,29 @@
   merge threads just as they end, each time it is told to stop. A crash of the
   C library there would cost no rows, by reading and not by a run, but the exit
   status and the last lines of the log.
+- **A question that keeps a few rows in an order other than by time can end at
+  one reader, and leave a sound peer out for some five seconds.** Only where
+  readers are told of their peers. Such a question (`select body, service_name
+  from logs where timestamp_ns >= ... and timestamp_ns < ... order by body
+  limit 7`), over a time that begins and ends inside files and reaches into few
+  of them, can have the parts of two readers name the same columns in another
+  order. The reader that was asked then answers it alone, and asks that peer
+  for no part of any question for some five seconds. **No answer is wrong**:
+  ninety such questions gave what a reader without peers gives, in this release
+  as in 1.0.3 and 1.0.4, which have the fault too. What is lost is the peers'
+  help: with one such question a second at one reader of four, for twenty
+  seconds, that reader had one peer or none for nearly all its other questions.
+  The log says that the peer `gave no part of a question: it refused the part
+  (... gives other columns than its cut says ...)`, and
+  `siglake_query_parts_not_given{why="refused"}` goes up by one: **the peer is
+  sound, and nothing is to be done to it**. With `--parts-from-mib` as it is,
+  it was seen with four readers in 30 of 72 such questions whose time reached
+  into three to five files of 494 MB, each one row group, and in none over a
+  table made like it with row groups of 20,000 rows. Until it is mended: in our
+  tests such a question stayed in parts where `timestamp` was selected as well,
+  or `*`; with `timestamp_ns` it still happened. A question in the order of its
+  time (`order by timestamp_ns desc limit 7`) is not among them: none of 1,104
+  put a peer out.
 
 ## 1.0.4, 30 December 2026
 
