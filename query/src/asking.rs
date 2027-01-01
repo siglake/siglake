@@ -1007,7 +1007,11 @@ impl<T> Drop for Ended<T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lacks {
     /// The question holds a mistake of its asker's, which every reader of
-    /// it finds, this one in its own part.
+    /// it finds, this one in its own part; or its parts' plans have the
+    /// same columns where they are cut, in another order each: a plan is
+    /// made of the files of its part, and readers that are all of one build
+    /// and set alike make such plans of such a question
+    /// ([`PartExec::new`]).
     Question,
     /// The question needs more memory than it may hold, at the peer or
     /// here: no lack of the peer's, or an asker of such questions would
@@ -1060,7 +1064,7 @@ impl Lacks {
 
     fn in_words(self) -> &'static str {
         match self {
-            Lacks::Question => "the question does not hold",
+            Lacks::Question => "the question does not hold, or its parts are not planned alike",
             Lacks::Memory => "the question may hold no more memory",
             Lacks::Reach => "it was not reached",
             Lacks::Certificate => "there is no TLS session with it",
@@ -1764,12 +1768,17 @@ impl PartExec {
     /// `coming` in the columns `columns`, which are the asking reader's own
     /// part's where the plan is cut, and in the order `order` where the cut
     /// is a sort. Refused where the reply's columns are others, by name or
-    /// by type.
-    pub(crate) fn new(coming: Coming, columns: SchemaRef, order: Option<&LexOrdering>, here: Here, divided: Arc<Divided>) -> Result<PartExec> {
+    /// by type: its reader plans otherwise than this one. And where they
+    /// are these in another order, which is no lack of its reader's: the
+    /// peer is asked for its parts of the questions that follow.
+    pub(crate) fn new(coming: Coming, columns: SchemaRef, order: Option<&LexOrdering>, here: Here, divided: Arc<Divided>) -> std::result::Result<PartExec, NoPart> {
         let said_of = |schema: &SchemaRef| -> Vec<String> { schema.fields().iter().map(|field| format!("{} {}", field.name(), field.data_type())).collect() };
-        let (theirs, ours) = (said_of(&coming.schema), said_of(&columns));
+        let (mut theirs, mut ours) = (said_of(&coming.schema), said_of(&columns));
         if theirs != ours {
-            return Err(crate::shared::refused(format!("part {} gives other columns than its cut says: [{}] where the cut is of [{}]", coming.part, theirs.join(", "), ours.join(", "))));
+            let why = crate::shared::refused(format!("part {} gives other columns than its cut says: [{}] where the cut is of [{}]", coming.part, theirs.join(", "), ours.join(", ")));
+            theirs.sort_unstable();
+            ours.sort_unstable();
+            return Err(NoPart::of(if theirs == ours { Lacks::Question } else { Lacks::Version }, why.to_string()));
         }
         let ordered = match order {
             Some(order) => EquivalenceProperties::new_with_orderings(columns, [order.clone()]),
@@ -2263,7 +2272,7 @@ mod tests {
         });
         let exec = coming.and_then(|coming| {
             let columns = columns.unwrap_or_else(|| Arc::new(Schema::new(coming.schema.fields().iter().map(|field| field.as_ref().clone().with_nullable(false)).collect::<Vec<Field>>())));
-            PartExec::new(coming, columns, None, ran, divided.clone()).map_err(|refused| refused.to_string())
+            PartExec::new(coming, columns, None, ran, divided.clone()).map_err(|refused| refused.why)
         });
         (exec, divided)
     }
@@ -2960,6 +2969,34 @@ mod tests {
             let (exec, _) = part_in(&asks(replies(frames.clone(), frames.len())), batches.clone(), Some(columns)).await;
             let why = exec.unwrap_err();
             assert!(why.contains(crate::shared::REFUSED) && why.contains("part 1 gives other columns than its cut says"), "{why}");
+        }
+    }
+
+    /// A part that has the columns of the asking reader's own part in
+    /// another order is no fault of the peer's that gave it: it is counted
+    /// of the question, and the peer is asked for its parts of the
+    /// questions that follow. One that has other columns is of a reader
+    /// that plans otherwise, which is left out for a while.
+    #[tokio::test]
+    async fn a_peer_whose_part_has_its_columns_in_another_order_is_not_left_out() {
+        let (frames, _) = reply();
+        let field = |name: &str, of: DataType| Field::new(name, of, false);
+        for (columns, counted, at_hand) in [
+            (vec![field("n", DataType::Int64), field("service_name", DataType::Utf8)], "question", 1),
+            (vec![field("n", DataType::Int64), field("service", DataType::Utf8)], "refused", 0),
+            (vec![field("n", DataType::Utf8), field("service_name", DataType::Int64)], "refused", 0),
+            (vec![field("service_name", DataType::Utf8)], "refused", 0),
+        ] {
+            let asks = asks(replies(frames.clone(), frames.len()));
+            let peer = asks.at_hand().remove(0);
+            let asking = Asking { words: "select 1".into(), workspaces: None, until: None };
+            let coming = asks.ask(&peer, &asking, 1, 2, 0, &BTreeMap::new(), &unbounded()).begun().await.unwrap();
+            let nobody: Here = Arc::new(|_task: Arc<TaskContext>| -> Pin<Box<dyn Future<Output = Result<SendableRecordBatchStream>> + Send>> { Box::pin(std::future::pending()) });
+            let why = PartExec::new(coming, Arc::new(Schema::new(columns)), None, nobody, Arc::new(Divided::of(2, Kind::Sorted, true))).unwrap_err();
+            assert!(why.why.contains(crate::shared::REFUSED) && why.why.contains("part 1 gives other columns than its cut says"), "{}", why.why);
+            asks.gave_none(&peer, &why);
+            let given: Vec<(&str, u64)> = Lacks::ALL.iter().zip(asks.not_given()).filter(|(_, count)| *count > 0).map(|(lacks, count)| (lacks.name(), count)).collect();
+            assert_eq!((given, asks.at_hand().len()), (vec![(counted, 1)], at_hand), "{}", why.why);
         }
     }
 

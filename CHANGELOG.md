@@ -184,6 +184,22 @@
   files from another line of versions that has the same number as the one that
   the catalog names. 1.0.5 names both under "Not in it yet".
 
+- **A question that keeps a few rows in an order other than by time leaves no
+  sound peer out.** 1.0.5 names the fault under "Not in it yet": "A question
+  that keeps a few rows in an order other than by time can end at one reader,
+  and leave a sound peer out for some five seconds". Over a time that begins
+  and ends inside files and reaches into few of them, the parts of two readers
+  can name the same columns in two orders. The reader that was asked still
+  answers such a question alone, and now goes on asking that peer for its parts
+  of other questions. In `siglake_query_parts_not_given` it is counted
+  `question` and no longer `refused`, the log says nothing of it, and its
+  answer says `"one_reader": "refused"`. A part with other columns than the
+  asked reader's is refused as before. Ninety such questions were asked of two
+  readers, of three and of four, with and without this change, one at a time,
+  of two tables at rest on one machine: without it 25, 65 and all 90 of them
+  left a peer out, with it none, and every answer was a lone reader's, row for
+  row.
+
 ## 1.0.5, 1 January 2027
 
 ### Moving from 1.0.4
