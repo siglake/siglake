@@ -2406,7 +2406,7 @@ where a reader that has peers answered it alone, with why in a word:
 | `list` | the table's list of files answers it, and the files come to `--parts-from-mib` (`reads_little` where they do not) |
 | `no_peer` | no peer was at hand |
 | `no_room` | there was no room for its parts together when they were planned |
-| `refused` | this reader could not plan a part it was to run itself, its own or one that a peer did not give, at the version of the table the parts were asked at; or a part of a sorted question came with its columns in another order than this reader's own |
+| `refused` | this reader could not plan a part it was to run itself, its own or one that a peer did not give, at the version of the table the parts were asked at |
 
 Of a count that dictionaries alone tell, `indexes_to_ask` says how many
 indexes it had to ask, in parts or not. A question asked again of the reader
@@ -2471,8 +2471,7 @@ there are parts.
   of the questions of the next 5 seconds, and where peers are found by a name,
   until it has said again which reader it is. A reader is left out for what it
   lacks and not for what the question does: one whose part was refused for
-  memory (507), or for a mistake in its words, or whose part came with its
-  columns in another order than the asked reader's, is asked for the next.
+  memory (507), or for a mistake in its words, is asked for the next.
 - **Silent.** A reader that is at work on a part says twice a second that it
   is there, from half a second after it was asked until the part has ended.
   One of which nothing comes for `--peers-silent-seconds` (3 unless told) is
@@ -2651,8 +2650,8 @@ where it was told them (`--peers`, `--peers-name`):
 | `siglake_query_peers_lookups_failed` | lookups of the peers' name that gave no answer |
 | `siglake_query_questions_in_parts` | questions it asked in parts |
 | `siglake_query_parts_asked` | the parts of those that it asked of peers: all but its own |
-| `siglake_query_parts_run_here` | those of them it ran itself in a peer's place. Against `parts_asked`, this is how often the peers do not give what they are asked for: some while readers are replaced or one is full, and of a question counted `question` or `memory` below; none otherwise |
-| `siglake_query_parts_not_given{why="..."}` | parts that a peer did not give, or not all of, by why. Of the question: `question` (a mistake in it, or it is a sorted one whose parts have their columns in two orders: the peer is asked for its parts of the questions that follow), `memory` (it may hold no more, there or here). Of the peer: `away` (not reached), `silent` (nothing came of it, or no whole piece), `certificate` (no TLS session with it), `secret` (one of the two does not show the other that it has the deployment's secret, or was given none, or what came was not sealed by it), `busy` (no place, or not ready), `refused` (another release, or it does not have the table, or not at that version, or its clock is of another time, or it takes no request so long, which is another `--max-question-bytes` or a proxy's limit on a body, or was not told how long one is, or did not take it for the one sealed for it, which is another reader at the same address or a request changed on its way: the log says which), `time` (the question's time was over there), `failed` (anything else) |
+| `siglake_query_parts_run_here` | those of them it ran itself in a peer's place. Against `parts_asked`, this is how often the peers do not give what they are asked for: some while readers are replaced or one is full, none otherwise |
+| `siglake_query_parts_not_given{why="..."}` | parts that a peer did not give, or not all of, by why. Of the question: `question` (a mistake in it), `memory` (it may hold no more, there or here). Of the peer: `away` (not reached), `silent` (nothing came of it, or no whole piece), `certificate` (no TLS session with it), `secret` (one of the two does not show the other that it has the deployment's secret, or was given none, or what came was not sealed by it), `busy` (no place, or not ready), `refused` (another release, or it does not have the table, or not at that version, or its clock is of another time, or it takes no request so long, which is another `--max-question-bytes` or a proxy's limit on a body, or was not told how long one is, or did not take it for the one sealed for it, which is another reader at the same address or a request changed on its way: the log says which), `time` (the question's time was over there), `failed` (anything else) |
 | `siglake_query_parts_lost` | parts lost when some of their rows had been taken, or that the reader could not run in the peer's place: each a question asked again of this reader alone, or failed |
 
 And of what it answered for them, where it was given the secret:

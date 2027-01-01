@@ -260,6 +260,9 @@ fn asked_in_parts() -> Vec<(&'static str, String)> {
         ("sorted", "select l.body from logs as l join (values ('svc-0'), ('svc-2')) as v(service) on l.service_name = v.service order by l.body desc limit 10".to_string()),
         ("sorted", SORTED.to_string()),
         ("sorted", "select body, length(body) as letters from logs order by letters desc, body limit 10".to_string()),
+        // Of few files, the first and the last of them in part: of four parts one is planned with its columns in another order
+        // than the others.
+        ("sorted", format!("select body, service_name from logs where timestamp_ns >= {} and timestamp_ns < {} order by body limit 7", time(900), time(1_950))),
         ("counts", GATHERED[3].1.to_string()),
     ]
 }

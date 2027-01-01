@@ -1010,8 +1010,10 @@ pub(crate) enum Lacks {
     /// it finds, this one in its own part; or its parts' plans have the
     /// same columns where they are cut, in another order each: a plan is
     /// made of the files of its part, and readers that are all of one build
-    /// and set alike make such plans of such a question
-    /// ([`PartExec::new`]).
+    /// and set alike can make such plans ([`PartExec::new`]). Of a sorted
+    /// question they did, until a sort's columns were put in the order of
+    /// their names for it ([`crate::shared::Cut`]); of none is it known
+    /// now.
     Question,
     /// The question needs more memory than it may hold, at the peer or
     /// here: no lack of the peer's, or an asker of such questions would

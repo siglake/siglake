@@ -5889,5 +5889,12 @@
     "by": "reader: a_peer_whose_part_has_its_columns_in_another_order_is_not_left_out",
     "old": "            return Err(NoPart::of(if theirs == ours { Lacks::Question } else { Lacks::Version }, why.to_string()));",
     "new": "            return Err(NoPart::of(Lacks::Version, why.to_string()));"
+  },
+  {
+    "name": "a-sorts-columns-are-left-in-the-order-they-were-planned-in",
+    "file": "query/src/shared.rs",
+    "by": "reader: the_parts_of_a_sort_have_their_columns_in_one_order_however_each_is_planned the_parts_of_a_question_put_together_answer_as_the_whole_plan a_question_asked_in_parts_is_answered_as_by_one_reader_at_each_cut",
+    "old": "        let (below, by) = by_their_names(node, by)?;",
+    "new": "        let below = node.clone();"
   }
 ]

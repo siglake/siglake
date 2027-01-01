@@ -141,7 +141,8 @@ use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::function::StateFieldsArgs;
 use datafusion::logical_expr::{Aggregate, Expr, ExprSchemable, LogicalPlan, TableScan};
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
-use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, PhysicalExpr};
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::coop::CooperativeExec;
@@ -150,7 +151,7 @@ use datafusion::physical_plan::execution_plan::{replace_children_if_necessary, E
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::{CrossJoinExec, HashJoinExec, NestedLoopJoinExec};
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
-use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
@@ -1395,6 +1396,56 @@ fn streamed_as(planned: &Partitioning, together: Arc<dyn ExecutionPlan>) -> Resu
     })
 }
 
+/// `rows` in the columns of `columns`, which are its own by their names, in
+/// whatever order: as it stands where they are in that order already.
+fn in_columns(rows: Arc<dyn ExecutionPlan>, columns: &SchemaRef) -> Result<Arc<dyn ExecutionPlan>> {
+    let has = rows.schema();
+    if has.fields().iter().map(|field| field.name()).eq(columns.fields().iter().map(|field| field.name())) {
+        return Ok(rows);
+    }
+    let each = columns.fields().iter().map(|field| Ok(ProjectionExpr { expr: Arc::new(Column::new_with_schema(field.name(), &has)?), alias: field.name().clone() })).collect::<Result<Vec<_>>>()?;
+    Ok(Arc::new(ProjectionExec::try_new(each, rows)?))
+}
+
+/// The sort `sort`, which sorts by `by`, with its columns in the order of
+/// their names, and what it sorts by told of them there.
+///
+/// Which order a sort has its columns in is nothing of the question's. A
+/// plan puts them in the question's order where the rows are read, under
+/// the sort, or leaves them in the table's order there and puts them in the
+/// question's over it. It was seen to do the first where all that a part
+/// had to read was one row group that the question's time cuts, and the
+/// second where there was more, or nothing. A question over a time that
+/// begins and ends inside files and reaches into few of them has parts of
+/// both kinds: they came in columns of the same names and types, in two
+/// orders, and were not put together. In the order of their names they
+/// come in one.
+///
+/// Where two columns have one name, which a question may not ask of one
+/// table, the sort is left as it is.
+fn by_their_names(sort: &Arc<dyn ExecutionPlan>, by: LexOrdering) -> Result<(Arc<dyn ExecutionPlan>, LexOrdering)> {
+    let has = sort.schema();
+    let mut places: Vec<usize> = (0..has.fields().len()).collect();
+    places.sort_by_key(|place| has.field(*place).name());
+    if places.windows(2).any(|two| has.field(two[0]).name() == has.field(two[1]).name()) {
+        return Ok((sort.clone(), by));
+    }
+    // A column is told by its place: the name a plan has for it beside that may be another than its own.
+    let told = |expr: Arc<dyn PhysicalExpr>| {
+        expr.transform_down(|expr| match expr.downcast_ref::<Column>() {
+            Some(column) => {
+                let place = places.iter().position(|place| *place == column.index()).ok_or_else(|| DataFusionError::Internal(format!("a sort by a column it does not have: {column}")))?;
+                Ok(Transformed::yes(Arc::new(Column::new(has.field(column.index()).name(), place)) as Arc<dyn PhysicalExpr>))
+            }
+            None => Ok(Transformed::no(expr)),
+        })
+        .data()
+    };
+    let by = by.iter().map(|by| Ok(PhysicalSortExpr::new(told(by.expr.clone())?, by.options))).collect::<Result<Vec<_>>>()?;
+    let by = LexOrdering::new(by).ok_or_else(|| DataFusionError::Internal("a sort by nothing".to_string()))?;
+    Ok((in_columns(sort.clone(), &Arc::new(has.project(&places)?))?, by))
+}
+
 /// The cut at `node` itself, if it is a place for one. `merged` is how many
 /// rows a merge above `node` keeps of its streams, where there is one with
 /// nothing between that does more than hand each row on in its place.
@@ -1440,9 +1491,10 @@ fn here(node: &Arc<dyn ExecutionPlan>, merged: Option<Option<usize>>) -> Result<
         if fetch.is_some_and(|kept| !kept_of_all(kept)) {
             return Ok(None);
         }
-        let merging = by.clone();
-        let above: Above = Box::new(move |together| Ok(Arc::new(SortPreservingMergeExec::new(merging, together).with_fetch(fetch))));
-        return Ok(Some(Cut { kind: Kind::Sorted, reads: reads(Kind::Sorted, &node.schema(), &format!("by [{by}] fetch {fetch:?}")), below: node.clone(), above, sorted: Some((by, fetch)), stops_at: None }));
+        let (below, by) = by_their_names(node, by)?;
+        let (merging, planned) = (by.clone(), node.schema());
+        let above: Above = Box::new(move |together| in_columns(Arc::new(SortPreservingMergeExec::new(merging, together).with_fetch(fetch)), &planned));
+        return Ok(Some(Cut { kind: Kind::Sorted, reads: reads(Kind::Sorted, &below.schema(), &format!("by [{by}] fetch {fetch:?}")), below, above, sorted: Some((by, fetch)), stops_at: None }));
     }
     if let Some(counts) = node.downcast_ref::<crate::counts::CountsExec>() {
         // Added up by their values, so every value's column must be there.
@@ -1930,8 +1982,6 @@ pub(crate) mod tests {
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::physical_plan::parquet::ParquetAccessPlan;
     use datafusion::execution::object_store::ObjectStoreUrl;
-    use datafusion::physical_expr::expressions::Column;
-    use datafusion::physical_expr::PhysicalSortExpr;
     use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
     use futures::StreamExt;
     use siglake::batch::Shape;
@@ -4434,6 +4484,7 @@ pub(crate) mod tests {
     fn shapes() -> Vec<(String, Kind, Held)> {
         let between = format!("timestamp_ns >= {} and timestamp_ns < {}", time(250), time(1_650));
         let late = format!("timestamp_ns > {}", time(2_240));
+        let few = format!("timestamp_ns >= {} and timestamp_ns < {}", time(900), time(1_950));
         let seconds = "(timestamp_ns - 1700000000000000000) / 1000000000";
         let same = |sql: &str, kind: Kind| (sql.to_string(), kind, Held::Same);
         let of = |sql: &str, kind: Kind, limit: &str| (format!("{sql} {limit}"), kind, Held::Of(sql.to_string()));
@@ -4474,6 +4525,11 @@ pub(crate) mod tests {
             same(&format!("select timestamp, body from logs where timestamp >= {} order by timestamp limit 25", at(1_000)), Kind::Sorted),
             same("select body, length(body) as letters from logs where service_name = 'svc-1' order by body desc limit 20", Kind::Sorted),
             same("select body from logs where service_name = 'svc-2' order by body", Kind::Sorted),
+            // Of a time that begins and ends inside files and reaches into few: of three parts one reads a single row group that
+            // the time cuts, and its plan has the columns in another order at the sort than the plans of the others.
+            same(&format!("select body, service_name from logs where {few} order by body limit 7"), Kind::Sorted),
+            same(&format!("select body from logs where {few} order by service_name, body limit 7"), Kind::Sorted),
+            same(&format!("select severity_text, body, service_name from logs where {few} order by severity_number, timestamp_ns desc limit 7"), Kind::Sorted),
             // Rows left out of the start of a sorted answer are left out once, above the sort.
             same("select body from logs order by body limit 5 offset 3", Kind::Sorted),
             // A limit over a sort is a sort's; an aggregate over that is run once, above it.
@@ -4684,6 +4740,44 @@ pub(crate) mod tests {
             std::fs::remove_dir_all(&dir).unwrap();
         }
         assert!(wrong.is_empty(), "{} of the questions:\n\n{}", wrong.len(), wrong.join("\n\n"));
+    }
+
+    /// The sort a plan is cut at, as it was planned: the first there is
+    /// under what the cut puts over it.
+    fn sort_of(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+        match plan.is::<SortExec>() {
+            true => plan.clone(),
+            false => sort_of(plan.children()[0]),
+        }
+    }
+
+    /// Two plans of one sorted question may have the same columns at the
+    /// sort in two orders, by what each part has to read. What a
+    /// part gives there is in the order of the columns' names, and so is
+    /// what is said of it.
+    #[tokio::test]
+    async fn the_parts_of_a_sort_have_their_columns_in_one_order_however_each_is_planned() {
+        let dir = std::env::temp_dir().join(format!("siglake-shared-orders-{}", std::process::id()));
+        let engine = reader(&dir).await;
+        let names = |plan: &Arc<dyn ExecutionPlan>| -> Vec<String> { plan.schema().fields().iter().map(|field| field.name().clone()).collect() };
+        let few = format!("timestamp_ns >= {} and timestamp_ns < {}", time(900), time(1_950));
+        for (select, by, at_the_cut) in [
+            ("body, service_name", "body", "body Utf8, service_name Utf8"),
+            ("body", "service_name, body desc", "body Utf8, service_name Utf8"),
+            ("severity_text, body, service_name", "body", "body Utf8, service_name Utf8, severity_text Utf8"),
+        ] {
+            let sql = format!("select {select} from logs where {few} order by {by} limit 7");
+            let (mut planned, mut given, mut reads) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+            for share in parts(3, GRAINS[0]) {
+                let (cut, rows) = part_of(&engine, &sql, &share).await;
+                planned.insert(names(&sort_of(cut.below())));
+                given.insert(names(&rows));
+                reads.insert(cut.reads().to_string());
+            }
+            assert_eq!((planned.len(), given.len(), reads.len()), (2, 1, 1), "{sql}: {planned:?} {given:?} {reads:?}");
+            assert!(reads.first().unwrap().ends_with(&format!("| {at_the_cut}")), "{sql}: {reads:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
