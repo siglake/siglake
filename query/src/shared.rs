@@ -1419,7 +1419,8 @@ fn in_columns(rows: Arc<dyn ExecutionPlan>, columns: &SchemaRef) -> Result<Arc<d
 ///
 /// The names themselves are one in every part: a part's rows are read so
 /// that what the question calls its columns is put to them over the sort,
-/// whatever the part has to read ([`crate::provider`]).
+/// or under it in every part where a condition is left to be looked at
+/// above the scan, whatever the part has to read ([`crate::provider`]).
 ///
 /// Where two columns have one name, which a question may not ask of one
 /// table, the sort is left as it is.

@@ -770,7 +770,7 @@ impl Asks {
         let now = Instant::now();
         if why.lacks.is_the_questions() {
             if why.unfit && peer.is_told_of(why.lacks, now) {
-                eprintln!("the reader's peers: {} gave a part of a question that does not fit with the others: it was planned on the same terms, and has other columns or is cut at another place. This reader answers without it, and goes on asking that one for its parts of other questions", peer.said);
+                eprintln!("the reader's peers: {} gave a part of a question that does not fit with the others: it was planned on the same terms, and has other columns or is cut at another place. This reader runs that part itself or answers alone, and goes on asking that one for its parts of other questions", peer.said);
             }
             return;
         }

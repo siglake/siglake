@@ -197,12 +197,12 @@
 
   Should a part not fit with the others all the same, its peer is not left out
   for it, where the two readers are of one build and planned it on the same
-  terms: the asked reader answers without that part, and goes on asking the peer
-  for its parts of other questions. In `siglake_query_parts_not_given` such a
-  part is counted `question` and not `refused`, and the log says so of a peer
-  once a minute at the most. Where rows are equal in all that a question sorts
-  by, it may keep others of them in parts than a reader alone does, as two
-  readers alone may.
+  terms: the asked reader runs that part itself, or answers the question alone,
+  and goes on asking the peer for its parts of other questions. In
+  `siglake_query_parts_not_given` such a part is counted `question` and not
+  `refused`, and the log says so of a peer once a minute at the most. Where rows
+  are equal in all that a question sorts by, it may keep others of them in parts
+  than a reader alone does, as two readers alone may.
 
   Ninety such questions were asked of two readers, of three and of four, one at
   a time, of two tables at rest on one machine, and the same ninety with `as
@@ -211,8 +211,15 @@
   With it every one was answered in parts, no peer was left out, and every
   answer was that of a reader without peers, row for row. They were of five
   forms, over eighteen times. Another 481, of 37 forms and of two small tables,
-  were answered so too. How long such a question takes was not measured, and a
-  table that is being written was not tried.
+  were answered so too. A table that is being written was not tried.
+
+  Over ten million rows in two files at rest, by two and four readers of four
+  threads on one machine, those that were answered in parts before take as long
+  as they did. Those that ended at one of four readers and are now answered in
+  parts took a twentieth to a fifth less at their first asking and a third more
+  when asked again: asked again, so small a question takes longer in parts than
+  of one reader, and unless `--parts-from-mib` is set lower it is not asked in
+  parts.
 
 ## 1.0.5, 1 January 2027
 
