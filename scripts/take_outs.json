@@ -5854,5 +5854,33 @@
     "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
     "old": "of.aggr_expr.iter().all(|expr| said_by_the_list(expr, rows_alone)) =>",
     "new": "of.aggr_expr.iter().any(|expr| said_by_the_list(expr, rows_alone)) =>"
+  },
+  {
+    "name": "indexes-that-list-no-minutes-are-asked-for-them",
+    "file": "query/src/provider.rs",
+    "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
+    "old": "let by_the_minute = self.options.minute_ranges && loaded.indexed.minutes;",
+    "new": "let by_the_minute = self.options.minute_ranges;"
+  },
+  {
+    "name": "a-file-with-no-index-is-asked-by-the-minute",
+    "file": "query/src/provider.rs",
+    "by": "reader: how_many_indexes_a_count_asks_is_told_before_they_are_asked",
+    "old": "(by_the_minute && file.index.is_some() && ByMinute::of(time, file)?",
+    "new": "(by_the_minute && ByMinute::of(time, file)?"
+  },
+  {
+    "name": "a-question-whose-part-is-refused-says-nothing",
+    "file": "query/src/lib.rs",
+    "by": "reader: a_part_the_asked_reader_cannot_plan_itself_leaves_it_the_question",
+    "old": "                Err(Unanswered::Part(_)) => question.left_to_one(asking::OneReader::Refused),",
+    "new": "                Err(Unanswered::Part(_)) => {}"
+  },
+  {
+    "name": "a-question-of-no-table-of-the-readers-says-nothing",
+    "file": "query/src/lib.rs",
+    "by": "reader: a_question_that_gains_nothing_by_parts_is_asked_of_nobody",
+    "old": "let [(_, table)] = scanned.as_slice() else { return left_to_one(asking::OneReader::Kind) };",
+    "new": "let [(_, table)] = scanned.as_slice() else { return Ok(None) };"
   }
 ]

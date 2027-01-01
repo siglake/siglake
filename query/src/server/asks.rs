@@ -27,7 +27,7 @@ use crate::asking::{Asking, Asks, Name};
 use crate::forms::PART_ROWS;
 use crate::shared::tests::{gave, held_to, of_streams, opened, order_of, planned_of, reader, sorted, time, uncut, Order, GATHERED};
 use crate::shared::{Peers, WHO};
-use crate::short::tests::{made_as, put_with, records};
+use crate::short::tests::{made_as, put_as, put_with, put_without_index, records};
 use crate::{Engine, Within};
 
 /// How long a reader of these tests leaves out a peer that gave no part,
@@ -361,6 +361,7 @@ async fn a_question_that_gains_nothing_by_parts_is_asked_of_nobody() {
         // table, which the list of its files answers.
         let before_asking = [
             "select 1 as one",
+            "select count(*) as n from generate_series(1, 10)",
             "select timestamp_ns, severity_text from logs",
             "select body from logs where service_name = 'svc-1' order by timestamp desc",
             "select body, timestamp_ns from logs where service_name = 'svc-1' order by timestamp_ns desc limit 10",
@@ -376,7 +377,7 @@ async fn a_question_that_gains_nothing_by_parts_is_asked_of_nobody() {
         ];
         for sql in before_asking {
             let ((rows, stats), (whole, _)) = (answered(&asker, sql).await, answered(&alone, sql).await);
-            let why = if sql.starts_with("select count(*)") { "list" } else { "kind" };
+            let why = if sql.starts_with("select count(*)") && sql.ends_with("from logs") { "list" } else { "kind" };
             assert_eq!((held(sql, rows), left(&stats)), (held(sql, whole), Some(why)), "{of} readers: {sql}");
         }
         assert_eq!(readers.taken().await, vec![0; of - 1], "{of} readers");
@@ -528,19 +529,28 @@ async fn how_many_indexes_a_count_asks_is_told_before_they_are_asked() {
     let (_, stats) = answered(&peer(of_times), &minutes).await;
     assert_eq!((stats.get("one_reader"), stats.get("indexes_to_ask"), &stats["parts"]["of"]), (None, None, &json!(2)), "{stats}");
     // A table whose indexes hold the values of attributes, and do not say where words stand, so that they hold
-    // none of one letter or two. An attribute's value that few rows hold is among a file's keys and not in its
-    // dictionary; and a short word beside another is looked for in the rows that hold the other.
+    // none of one letter or two, nor the minutes its rows are in. An attribute's value that few rows hold is among
+    // a file's keys and not in its dictionary; a short word beside another is looked for in the rows that hold the
+    // other; and which rows are in some minutes is told by their times.
     let of_this = siglake::iceberg::TableOptions { fields: true, attributes: siglake::index::Attributes::All, ..Default::default() };
     let (location, store, mut table) = made_as(&readers.dir, "unplaced", of_this).await;
     put_with(&store, &mut table, "a", &records(0, 300, "prompt"), siglake::batch::Shape::Otel, true, &siglake::parquet_out::ParquetOptions::default(), "time-buckets,group-counts,seg3,fields,attributes").await;
-    let of_it = || Engine::with_catalog(&[("logs".to_string(), location.clone())], &of_streams(4), None).unwrap();
-    let asks = Asks::of(vec![("reader 1".to_string(), Client::within(takes(&peer(of_it())), None))], &Peers::of(SECRET.as_bytes()).unwrap(), 0, LONG).counting_from(usize::MAX);
-    let engine = of_it();
-    engine.asks_parts(Arc::new(asks));
-    let asker = peer(engine);
-    for (of, told) in [("word_terms(body, 'answered')", Some(1)), ("word_terms(body, 'answered no')", None), ("service_name = 'svc-1'", Some(1)), ("log_attributes['model'] = 'm1'", None)] {
-        let (_, stats) = answered(&asker, &format!("select count(*) as n from logs where {of}")).await;
-        assert_eq!((to_ask(&stats), stats.get("parts").is_some()), (told, told.is_none()), "{of}: {stats}");
+    let minutes = format!("timestamp_ns >= {}", time(100));
+    let of_values = vec![("word_terms(body, 'answered')", Some(1)), ("word_terms(body, 'answered no')", None), ("service_name = 'svc-1'", Some(1)), ("log_attributes['model'] = 'm1'", None), (minutes.as_str(), None)];
+    // And one whose indexes have the minutes, with a file that the table names no index of: its rows' times are read.
+    let of_this = siglake::iceberg::TableOptions { positions: true, fields: true, minutes: true, ..Default::default() };
+    let (without, store, mut table) = made_as(&readers.dir, "unindexed", of_this).await;
+    put_without_index(&store, &mut table, "a", &records(0, 300, "prompt"), &siglake::parquet_out::ParquetOptions::default()).await;
+    for (location, asked) in [(location, of_values), (without, vec![(minutes.as_str(), None)])] {
+        let of_it = || Engine::with_catalog(&[("logs".to_string(), location.clone())], &of_streams(4), None).unwrap();
+        let asks = Asks::of(vec![("reader 1".to_string(), Client::within(takes(&peer(of_it())), None))], &Peers::of(SECRET.as_bytes()).unwrap(), 0, LONG).counting_from(usize::MAX);
+        let engine = of_it();
+        engine.asks_parts(Arc::new(asks));
+        let asker = peer(engine);
+        for (of, told) in asked {
+            let (_, stats) = answered(&asker, &format!("select count(*) as n from logs where {of}")).await;
+            assert_eq!((to_ask(&stats), stats.get("parts").is_some()), (told, told.is_none()), "{location}: {of}: {stats}");
+        }
     }
     readers.gone();
 }
@@ -613,6 +623,50 @@ async fn a_count_that_dictionaries_tell_is_asked_in_parts_from_so_many_indexes()
         readers.none_failed().await;
         readers.gone();
     }
+}
+
+/// A part that the asked reader was to run itself may be one it cannot plan
+/// either, at the version the question was asked at: the question is then its
+/// own, of the version it has come to. Here a peer gives no part, and the
+/// table has moved on meanwhile, under a reader that keeps no version it has
+/// left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_the_asked_reader_cannot_plan_itself_leaves_it_the_question() {
+    let readers = Readers::of("moved-on", 2).await;
+    let sql = "select count(*) as n from logs where word_terms(body, 'answered')";
+    let that_asks: Arc<std::sync::OnceLock<Arc<Endpoint>>> = Arc::default();
+    let moved_on: Takes = {
+        let gives_none = takes(&Endpoint::new(Arc::new(another(&readers.dir).await), None, true, Limits::default()));
+        let (that_asks, dir) = (that_asks.clone(), readers.dir.clone());
+        Arc::new(move |request: Request<Full<Bytes>>| -> Pin<Box<dyn Future<Output = Response<Handed>> + Send>> {
+            let (gives_none, that_asks, dir) = (gives_none.clone(), that_asks.clone(), dir.clone());
+            Box::pin(async move {
+                let logs = that_asks.get().expect("the reader that asks").engine.tables()[0].1.clone();
+                // Its own part is planned of the version there is: it has asked an index of that.
+                let began = Instant::now();
+                while logs.work.files_asked.load(Relaxed) == 0 {
+                    assert!(began.elapsed() < Duration::from_secs(60), "the reader that asks plans no part of its own");
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let (_, store, mut table) = made_as(&dir, "logs", siglake::iceberg::TableOptions::default()).await;
+                put_as(&store, &mut table, "late", &records(2_300, 100, "prompt"), siglake::batch::Shape::Otel, true, &siglake::parquet_out::ParquetOptions::default()).await;
+                logs.follow().await.unwrap().expect("a later version");
+                gives_none(request).await
+            })
+        })
+    };
+    let engine = opened(&readers.dir, crate::Options { versions_for_parts_bytes: 1, ..of_streams(4) }).await;
+    engine.asks_parts(Arc::new(Asks::of(vec![("reader 1".to_string(), Client::within(moved_on, None))], &Peers::of(SECRET.as_bytes()).unwrap(), 0, LONG)));
+    let asker = peer(engine);
+    assert!(that_asks.set(asker.clone()).is_ok());
+    let before = answered(&readers.alone().await, sql).await.0;
+    let (rows, stats) = answered(&asker, sql).await;
+    assert_eq!((&rows, left(&stats), to_ask(&stats)), (&answered(&readers.alone().await, sql).await.0, Some("refused"), Some(5)), "{stats}");
+    assert_ne!(rows, before, "the later version's rows are counted");
+    settled(&asker).await;
+    // It had been begun in parts, one of them asked of the peer and then this reader's, and is counted so.
+    assert_eq!((asker.engine.parts_asked(), metric(&asker, "siglake_query_questions_failed")), ([1, 1, 1, 0], 0));
+    readers.gone();
 }
 
 /// What a request for a part says, changed so that the reader it reaches

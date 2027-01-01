@@ -868,14 +868,30 @@ pub(crate) mod tests {
         put_file(store, table, name, file.bytes.clone(), &file.metadata, built.sidecar.expect("an index file"), shape, times).await
     }
 
+    /// The same of log records, with no index of the file that the table
+    /// would name.
+    pub(crate) async fn put_without_index(store: &Store, table: &mut Table, name: &str, rows: &RecordBatch, how: &ParquetOptions) {
+        let built = siglake::index::build(rows, Shape::Otel, &"time-buckets".parse().unwrap(), how.row_group_rows, &mut Scratch::default()).unwrap();
+        let file = encode_as(rows, &writer_properties(how, Shape::Otel).unwrap(), 0, built.footer, true).unwrap();
+        let times = rows.column_by_name(col::TIMESTAMP_NS).unwrap().as_primitive::<arrow::datatypes::Int64Type>().values().to_vec();
+        put_beside(store, table, name, file.bytes.clone(), &file.metadata, None, Shape::Otel, times).await
+    }
+
     /// Commit a data file and its index to the table, whoever wrote them,
     /// whose rows are at `times`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn put_file(store: &Store, table: &mut Table, name: &str, bytes: bytes::Bytes, footer: &parquet::file::metadata::ParquetMetaData, sidecar: bytes::Bytes, shape: Shape, times: Vec<i64>) {
+        put_beside(store, table, name, bytes, footer, Some(sidecar), shape, times).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn put_beside(store: &Store, table: &mut Table, name: &str, bytes: bytes::Bytes, footer: &parquet::file::metadata::ParquetMetaData, sidecar: Option<bytes::Bytes>, shape: Shape, times: Vec<i64>) {
         let (data, index) = (format!("data/{name}.parquet"), format!("index/{name}.puffin"));
         let size = bytes.len() as u64;
         store.store.put(&store.key(&data), bytes.into()).await.unwrap();
-        store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+        if let Some(sidecar) = &sidecar {
+            store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+        }
         let file = DataFile {
             path: store.url_for(&data),
             size,
@@ -885,7 +901,7 @@ pub(crate) mod tests {
             sorted: shape == Shape::Otel,
             day: None,
             stats: Some(ColumnStats::from_footer(footer)),
-            index: Some(IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: siglake::index::index_tail(&sidecar) }),
+            index: sidecar.map(|sidecar| IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: siglake::index::index_tail(&sidecar) }),
             index_blob: None,
         };
         table.append(&[file], None).await.unwrap();

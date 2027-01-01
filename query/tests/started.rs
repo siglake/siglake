@@ -296,6 +296,27 @@ fn told_nothing_on_loopback_the_program_holds_a_request_to_its_name_and_has_no_s
     assert!(!said.iter().any(|line| line.contains("no token is asked for") || line.contains("listed (--allow)")), "{said:#?}");
 }
 
+/// From how many indexes its peers are asked for parts of a count is what
+/// the program was told, in the readers it goes on to ask, whether they are
+/// named by their addresses or found by a name: it says at its start what
+/// those are to go by.
+#[test]
+fn told_from_how_many_indexes_its_peers_are_asked_the_program_asks_them_so() {
+    let dir = directory("peers");
+    let secret = dir.join("secret");
+    std::fs::write(&secret, "the readers of this deployment know one another by these words\n").unwrap();
+    let secret = secret.to_str().unwrap();
+    for (which, peers) in [("by-address", ["--peers", "http://127.0.0.1:1"]), ("by-name", ["--peers-name", "http://localhost:1"])] {
+        for (told, says) in [(&[][..], Some("; of a count that dictionaries alone tell, where it has 256 indexes or more to ask as well: ")), (&["--parts-from-files", "300"], Some("where it has 300 indexes or more to ask as well: ")), (&["--lookups", "64"], Some("where it has 64 indexes or more to ask as well: ")), (&["--parts-from-files", "0"], None)] {
+            let flags = [&["--listen", "127.0.0.1:0", "--peer-secret", secret], &peers[..], told].concat();
+            let said = started(which, &flags, &[]).ended();
+            let line = said.iter().find(|line| line.starts_with("the reader asks its peers for parts of a question forecast to read 1024 MiB or more")).unwrap_or_else(|| panic!("{flags:?}: {said:#?}"));
+            assert!(says.map_or_else(|| !line.contains("indexes"), |says| line.contains(says)), "{flags:?}: {line}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// `n` of `one`, with `between` them.
 fn chain(n: usize, one: &dyn Fn(usize) -> String, between: &str) -> String {
     (0..n).map(one).collect::<Vec<_>>().join(between)
