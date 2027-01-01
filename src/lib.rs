@@ -12,6 +12,7 @@ pub mod batch;
 pub mod behind;
 pub mod bench;
 pub mod catalog;
+pub mod claims;
 pub mod commit;
 pub mod commitbench;
 pub mod compact;
@@ -32,6 +33,8 @@ pub mod loadgen;
 mod damaged;
 #[cfg(test)]
 mod malformed;
+#[cfg(test)]
+mod stops;
 pub mod merge;
 pub mod merger;
 pub mod metrics;
@@ -64,3 +67,4 @@ pub mod tokens;
 pub mod upkeep;
 pub mod wal;
 pub mod wire;
+mod work;

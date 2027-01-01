@@ -52,6 +52,7 @@ use crate::room::{self, BATCH_BYTES};
 use crate::keys::{BuiltKeys, KeysOf, MergedKeys, Tape, KEYS_BLOB_TYPE, KEYS_TABLE_BLOB_TYPE};
 use crate::seg2::{Directory, Entry, Group, Place, PositionsPlace, Terms, Trailer, TRAILER_LEN};
 use crate::sink::{put_multipart, SinkSpec, Store, Upload};
+use crate::work::{goes_on, waited, Work};
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct MergeArgs {
@@ -1697,8 +1698,8 @@ tokio::task_local! {
 /// counted for it ([`Streaming::regrown`]): up to four parts of 524.3 MiB
 /// where the plan had six of 16 MiB. No plan can say which merge will
 /// outgrow its parts, so it is counted when it happens, with what the
-/// merges of old files need together and for as long as the merge lasts:
-/// no other begins into the memory this one has taken. Those already
+/// merges of old files need together and for as long as the merge lasts, and
+/// its threads: no other begins into the memory this one has taken. Those already
 /// under way are not stopped. Of a merge nobody counts, nothing.
 struct More(Option<(Arc<std::sync::atomic::AtomicU64>, u64)>);
 
@@ -2072,10 +2073,11 @@ fn parts_of(store: &Store, opened: &[Opened], part_bytes: u64) -> Result<Vec<Par
     Ok(parts)
 }
 
-/// A part being fetched, and not any further once nobody waits for it.
-struct Fetching(tokio::task::JoinHandle<Result<Window>>);
+/// A part being fetched, or the task that fetches them all, and not any
+/// further once nobody waits for it.
+struct Fetching<T = Result<Window>>(tokio::task::JoinHandle<T>);
 
-impl Drop for Fetching {
+impl<T> Drop for Fetching<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -2266,8 +2268,8 @@ async fn merge_streamed_told(store: &Store, sources: Vec<MergeSource>, shape: Sh
             Some(larger) => {
                 eprintln!("a merge is made again in larger parts: {err:#}");
                 let indexes: Vec<u64> = sources.iter().filter_map(|source| source.file.index.as_ref().map(|index| index.size)).collect();
-                let _more = More::than(&how, &larger, &indexes);
-                merge_streamed_in(store, sources, shape, column_stats, fetches, &larger, copying).await
+                let work = Work::here().holding(More::than(&how, &larger, &indexes));
+                work.part(merge_streamed_in(store, sources, shape, column_stats, fetches, &larger, copying)).await
             }
             None => Err(err),
         },
@@ -2293,6 +2295,7 @@ async fn merge_streamed_in(store: &Store, sources: Vec<MergeSource>, shape: Shap
 /// attributes in the file it writes (`copying`).
 async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shape, column_stats: bool, fetches: usize, how: &Streaming, copying: Copying) -> Result<Merged> {
     let t = Instant::now();
+    let work = Work::here();
     let fetches = fetches.max(1);
     // Futures that own what they use, behind one type: the caller's task
     // may have to be `Send`.
@@ -2361,7 +2364,9 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
     // has failed the merge whatever the others have. On a thread of its
     // own, as whatever reads a directory through is.
     let stored = opened.iter().fold(0u64, |bytes, s| bytes.saturating_add(s.file.size));
-    let (mut opened, within) = tokio::task::spawn_blocking(move || {
+    let (mut opened, within) = work.on_a_thread(move || {
+        #[cfg(test)]
+        crate::stops::here("the directories of a merge", &opened.iter().map(|s| s.file.path.as_str()).collect::<String>());
         let within = || -> Result<()> {
             if !opened.iter().all(|s| s.index.is_some()) {
                 return Ok(());
@@ -2410,7 +2415,7 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
     let (of_file, of_index) = (outgrown.clone(), index_outgrown.clone());
     let (index_tx, index_rx) = mpsc::channel::<Bytes>(1);
     let (of_store, runtime, index_upload_bytes, step, scratch) = (store.clone(), tokio::runtime::Handle::current(), how.index_upload_bytes, how.index_step_bytes, how.scratch);
-    let indexing = tokio::task::spawn_blocking(move || -> Result<(Option<SentFile>, u64)> {
+    let indexing = work.on_a_thread(move || -> Result<(Option<SentFile>, u64)> {
         let t = Instant::now();
         let sent = match indexes {
             Some(mut indexes) => {
@@ -2418,6 +2423,8 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
                 // Beside the server's log only where that leaves the log its
                 // room: held until the index is sent.
                 let (scratch, _given) = put_by_for(scratch, index_bytes);
+                #[cfg(test)]
+                crate::stops::here("the index of a merge", &heads[0].named);
                 Some(send_merged_index(heads, shape, Box::new(Stopping { to: Ending(PartSink::new(index_upload_bytes, index_tx, of_index)), stopped: index_stopped }), scratch)?)
             }
             None => None,
@@ -2433,13 +2440,18 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
 
     // The rows: read by one task, written by a thread, sent by this one.
     let (window_tx, mut window_rx) = mpsc::channel::<Result<Window>>(1);
-    let fetching = tokio::spawn(fetch_parts(store.clone(), from, how.ahead_bytes, fetches, window_tx));
+    let fetching = Fetching(tokio::spawn(fetch_parts(store.clone(), from, how.ahead_bytes, fetches, window_tx)));
     let (part_tx, part_rx) = mpsc::channel::<Bytes>(1);
     let (upload_bytes, together) = (how.upload_bytes, how.together);
-    let splicing = tokio::task::spawn_blocking(move || -> Result<(ParquetMetaData, u64, u64)> {
+    #[cfg(test)]
+    let named = paths.concat();
+    let splicing = work.on_a_thread(move || -> Result<(ParquetMetaData, u64, u64)> {
         let (mut current, mut next): (Option<Arc<Window>>, usize) = (None, 0);
         let mut window_of = |source: usize, group: usize| -> Result<Arc<Window>> {
             if starts.get(next) == Some(&(source, group)) {
+                #[cfg(test)]
+                crate::stops::here("a part of a merge", &named);
+                goes_on()?;
                 // The part before is let go first: what is read ahead is
                 // counted by what is held.
                 current = None;
@@ -2465,7 +2477,7 @@ async fn merge_streamed_as(store: &Store, sources: Vec<MergeSource>, shape: Shap
         (spliced, t.elapsed().as_nanos() as u64)
     };
     let (uploaded, (spliced, splice_ns), indexing, index_uploaded) = tokio::join!(put_parts(store, &data_key, part_rx, how.upload_bytes, how.uploads), spliced, indexing, index_upload);
-    fetching.abort();
+    drop(fetching);
     let t = Instant::now();
 
     // The file and its index are in the store only when all of both is
@@ -2541,7 +2553,12 @@ async fn merge_at_hand(store: &Store, sources: Vec<MergeSource>, shape: Shape, c
     );
     // Late rows put together are late rows still, and are named so.
     let prefix = crate::batch::merged_prefix(fetched.iter().map(|s| s.file.path.as_str()));
-    let built = tokio::task::spawn_blocking(move || build_as(&fetched, shape, together)).await.context("the merge stopped")??;
+    let built = Work::here().on_a_thread(move || {
+        #[cfg(test)]
+        crate::stops::here("a merge at hand", &fetched.iter().map(|s| s.file.path.as_str()).collect::<String>());
+        build_as(&fetched, shape, together)
+    });
+    let built = built.await.context("the merge stopped")??;
     ensure!(built.metadata.file_metadata().num_rows() as u64 == rows, "the merged file holds {} rows and its sources {rows}", built.metadata.file_metadata().num_rows());
 
     let t = Instant::now();
@@ -2728,6 +2745,8 @@ fn send_merged_index(sources: Vec<Head<'_>>, shape: Shape, mut out: Box<dyn Writ
     };
     let blob_at = at;
     let mut builder = Seg3Builder::sending(total_rows(heads)?, positions, out, scratch)?;
+    #[cfg(test)]
+    crate::stops::here("the terms of a merge", &heads[0].named);
     merge_terms(heads, &mut builder, CARRIED_POSITIONS_BYTES)?;
     let wait_ns: u64 = heads.iter().map(|head| if let HeadFrom::Store(of) = &head.from { of.waited.load(std::sync::atomic::Ordering::Relaxed) } else { 0 }).sum();
     // What long directories were held in goes back to the system at once:
@@ -4022,8 +4041,10 @@ impl Forward {
                 self.ask(of, to);
             }
             let (asked, mut fetch) = self.coming.pop_front().context("index: nothing more of a section is on its way")?;
+            #[cfg(test)]
+            crate::stops::here("a step of an index", of.key.as_ref());
             let waiting = Instant::now();
-            let bytes = of.runtime.block_on(&mut fetch.0).map_err(|err| anyhow::anyhow!("a fetch stopped: {err}"))??;
+            let bytes = waited(&of.runtime, &mut fetch.0)?.map_err(|err| anyhow::anyhow!("a fetch stopped: {err}"))??;
             of.waited.fetch_add(waiting.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             self.here.push_back((asked.start, bytes));
         }
@@ -5011,7 +5032,7 @@ fn terms_by_walk<'a>(mut segments: Vec<Segment<'a>>, in_store: bool, positions: 
 /// A writer that takes nothing more once `stopped` is set: what the index
 /// of a merge is written through, so that a merge whose rows stop it to be
 /// made again ([`WantsCopy`]) does not merge and send the rest of an index
-/// that is thrown away.
+/// that is thrown away. Nor does one that has been let go of.
 struct Stopping<W> {
     to: W,
     stopped: Arc<std::sync::atomic::AtomicBool>,
@@ -5021,7 +5042,7 @@ impl<W: Write> Stopping<W> {
     fn check(&self) -> std::io::Result<()> {
         match self.stopped.load(std::sync::atomic::Ordering::Relaxed) {
             true => Err(std::io::Error::other("the merge is being made again")),
-            false => Ok(()),
+            false => goes_on().map_err(std::io::Error::other),
         }
     }
 }
@@ -8653,7 +8674,10 @@ pub(crate) mod tests {
 
             // Nor when it is let go of while it is made again, as a
             // table that is closed lets go of it: no part of the second
-            // try lands, and the merge is dropped where it is.
+            // try lands, and the merge is dropped where it is. It is
+            // counted until the threads of that try have ended, of which
+            // the one that writes the index is held.
+            let held = crate::stops::hold("the index of a merge", dir.to_str().unwrap(), 2);
             let shut = parted.begun.load(Relaxed) + 3;
             parted.shut_at.store(shut, Relaxed);
             let mut again = Box::pin(NEEDED.scope(needed.clone(), merge_streamed_told(&store, said_small(), Shape::Otel, true, 4, &how, Copying::None)));
@@ -8666,9 +8690,17 @@ pub(crate) mod tests {
                     _ = tokio::time::sleep(std::time::Duration::from_millis(2)) => {}
                 }
             }
+            held.reached().await;
             assert_eq!(needed.load(Relaxed), 7 + more);
             drop(again);
-            assert_eq!(needed.load(Relaxed), 7);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert_eq!(needed.load(Relaxed), 7 + more);
+            held.let_go();
+            let began = Instant::now();
+            while needed.load(Relaxed) != 7 {
+                assert!(began.elapsed() < crate::stops::ENDS_WITHIN, "{} counted with no thread held", needed.load(Relaxed));
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
             parted.shut_at.store(0, Relaxed);
             parted.open.send_replace(true);
             // What it was sending is given up; an index it was ending
@@ -9439,6 +9471,369 @@ pub(crate) mod tests {
         merger.drain_all(&mut table).await;
         assert_eq!((metrics.old_merges.load(Relaxed), metrics.merge_failures.load(Relaxed)), (1, 0));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A table of four commits of one file of a thousand rows each, all of
+    /// days long past to a merger that takes every file for old, in a store
+    /// kept in memory, and what a merger of its needs.
+    async fn four_old_files(name: &str) -> (Store, Arc<crate::stops::Watched>, Table, crate::merger::MergeConfig) {
+        let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: name.to_string(), url: format!("memory:///{name}"), pointer: None, again: None };
+        let (store, watched) = crate::stops::Watched::over(&store);
+        let (table, cfg) = old_files(&store, 1).await;
+        (store, watched, table, cfg)
+    }
+
+    /// The same of `merges` times four commits in `store`, of which each four
+    /// are a merge, and a merger that makes all of them at once.
+    pub(crate) async fn old_files(store: &Store, merges: usize) -> (Table, crate::merger::MergeConfig) {
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        for commit in 0..4 * merges {
+            let source = source(&batch(commit * 10_000, 1000), "time-buckets,group-counts,seg3");
+            let (data, index) = (format!("data/ab-00-{commit:06}.parquet"), format!("index/ab-00-{commit:06}.puffin"));
+            store.store.put(&store.key(&data), source.data.clone().into()).await.unwrap();
+            let sidecar = source.index.clone().unwrap();
+            store.store.put(&store.key(&index), sidecar.clone().into()).await.unwrap();
+            let index = IndexFile { path: store.url_for(&index), size: sidecar.len() as u64, tail: crate::index::index_tail(&sidecar) };
+            let file = DataFile { path: store.url_for(&data), size: source.data.len() as u64, rows: 1000, min_ts_ns: source.file.min_ts_ns, max_ts_ns: source.file.max_ts_ns, sorted: true, day: None, stats: None, index: Some(index), index_blob: None };
+            table.append(&[file], None).await.unwrap();
+        }
+        let policy = Policy { target_rows: 1000, merge_factor: 2, max_merge_factor: 12, min_level_rows: 100, old_target_rows: 4000, old_after_ns: -1, fold_late: false, max_file_bytes: 0 };
+        (table, crate::merger::MergeConfig { policy, jobs: 1, old_jobs: merges, fetches: 4, keep_bytes: 0, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None })
+    }
+
+    /// Another writer of the table puts the rows of these of its files, each
+    /// alone in its commit, in files of its own, in one change: so each of
+    /// those commits is gone from the table, and no row is.
+    pub(crate) async fn written_again_by_another(store: &Store, files: &[&str]) {
+        let mut other = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        let listed = other.list_files().await.unwrap();
+        let of = |name: &str| other.manifests().iter().zip(&listed).find(|(_, files)| files.iter().any(|file| file.path.ends_with(name))).map(|(manifest, files)| (manifest.clone(), files.to_vec())).expect("the file's commit");
+        let taken: Vec<(ManifestRef, Vec<LiveFile>)> = files.iter().map(|name| of(name)).collect();
+        let mut again = Vec::new();
+        for file in taken.iter().flat_map(|(_, files)| files) {
+            let index = file.index.clone().unwrap();
+            let mut theirs = Vec::new();
+            for url in [&file.path, &index.path] {
+                let at = url.strip_prefix(&store.url_for("")).unwrap();
+                theirs.push(at.replace("ab-", "cd-"));
+                store.store.copy(&store.key(at), &store.key(theirs.last().unwrap())).await.unwrap();
+            }
+            let index = IndexFile { path: store.url_for(&theirs[1]), ..index };
+            again.push(DataFile { path: store.url_for(&theirs[0]), size: file.size, rows: file.rows, min_ts_ns: file.min_ts_ns, max_ts_ns: file.max_ts_ns, sorted: file.sorted, day: file.day, stats: None, index: Some(index), index_blob: None });
+        }
+        other.replace(&taken, &again).await.unwrap();
+    }
+
+    /// The memory a merge of old files was let have is given back however
+    /// the merge ends: made, failed, or made and refused by the table; given
+    /// up while it waits for its place; ended as its table is closed; and
+    /// where nobody is told of its end, for its merger is gone, its task has
+    /// panicked, or no task of it was begun.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_memory_a_merge_was_let_have_is_given_back_however_it_ends() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Duration;
+        for way in ["made", "failed", "refused", "without a place", "closed", "left", "panicked", "not begun"] {
+            let (store, watched, mut table, mut cfg) = four_old_files(&format!("ends-{}", way.replace(' ', "-"))).await;
+            if way == "not begun" {
+                // The runtime merges run on has ended, threads and all, and
+                // takes no task.
+                let gone = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+                cfg.runtime = gone.handle().clone();
+                std::thread::spawn(move || drop(gone)).join().unwrap();
+            }
+            let metrics = Arc::new(crate::metrics::Metrics::default());
+            let mut merger = crate::merger::Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+            let places = crate::merger::Places::new(1, 1);
+            merger.share(&places);
+            let place = places.old_taken().await;
+            merger.plan(&mut table).await;
+            assert_eq!((places.old_need() > 0, metrics.old_merges_in_flight.load(Relaxed)), (way != "not begun", 1), "{way}");
+            let given_back = async || {
+                let began = Instant::now();
+                while places.old_need() > 0 {
+                    assert!(began.elapsed() < Duration::from_secs(60), "{way}: {} bytes are still counted", places.old_need());
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            match way {
+                "without a place" => merger.leave(),
+                "failed" => *watched.refuses.lock().unwrap() = Some("ab-00-000002".to_string()),
+                "panicked" => watched.breaks.store(true, Relaxed),
+                "closed" | "left" => drop(watched.answers.send_replace(false)),
+                _ => {}
+            }
+            if way != "without a place" {
+                drop(place);
+            }
+            match way {
+                "closed" | "left" => {
+                    let began = Instant::now();
+                    while watched.reading() == 0 {
+                        assert!(began.elapsed() < Duration::from_secs(60), "the rows are not asked for");
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    assert!(places.old_need() > 0);
+                    if way == "closed" {
+                        merger.close(&mut table).await;
+                    } else {
+                        // Nobody can tell the merge to stop any more: it does.
+                        drop(merger);
+                    }
+                }
+                "panicked" | "not begun" => {}
+                "refused" => {
+                    // Its sources leave the table before what it made is put there.
+                    let mut other = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+                    let listed = other.list_files().await.unwrap();
+                    let taken: Vec<(ManifestRef, Vec<LiveFile>)> = other.manifests().iter().cloned().zip(listed.iter().map(|files| files.to_vec())).take(1).collect();
+                    other.drop_files(&taken).await.unwrap();
+                    merger.drain_all(&mut table).await;
+                }
+                _ => merger.drain_all(&mut table).await,
+            }
+            given_back().await;
+            assert_eq!((metrics.old_merges.load(Relaxed), metrics.merge_failures.load(Relaxed)), (u64::from(way == "made"), u64::from(way == "failed" || way == "refused")), "{way}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert_eq!((places.old_need(), places.need()), (0, 0), "{way}");
+        }
+    }
+
+    /// A merge that is under way when another writer takes a commit of it out
+    /// of the table is ended at the next look at the table: what it would
+    /// make could not be put there, and it holds its place and its memory for
+    /// nothing. So it is with one that has no place yet. It is no failure, and
+    /// is counted by itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_a_commit_of_which_has_gone_is_ended_at_the_next_look() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Duration;
+        let mut all = Vec::new();
+        for (kind, old, waits) in [("a merge of old files", true, false), ("a merge of fresh commits", false, false), ("one that has no place", true, true)] {
+            let (store, watched, mut table, mut cfg) = four_old_files(&format!("gone-{old}-{waits}")).await;
+            if !old {
+                cfg.policy = Policy { target_rows: 4000, old_target_rows: 0, ..cfg.policy };
+            }
+            let metrics = Arc::new(crate::metrics::Metrics::default());
+            let mut merger = crate::merger::Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+            let places = crate::merger::Places::new(1, 1);
+            merger.share(&places);
+            let place = if waits { Some(places.old_taken().await) } else { None };
+            watched.answers.send_replace(false);
+            merger.plan(&mut table).await;
+            assert_eq!([&metrics.old_merges_in_flight, &metrics.merges_in_flight].map(|count| count.load(Relaxed)), [u64::from(old), u64::from(!old)]);
+            let began = Instant::now();
+            while !waits && watched.reading() == 0 {
+                assert!(began.elapsed() < Duration::from_secs(60), "the rows are not asked for");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!((places.need() > 0) != waits && (places.old_need() > 0) == old);
+            written_again_by_another(&store, &["ab-00-000002.parquet"]).await;
+            // A compactor's look: the newest version, and the merges that have
+            // ended.
+            assert!(table.refresh().await.unwrap());
+            let look = Instant::now();
+            merger.settle(&mut table, None).await;
+            while !merger.idle() && look.elapsed() < crate::stops::ENDS_WITHIN {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                merger.settle(&mut table, None).await;
+            }
+            let ended = (merger.idle(), places.need() + places.old_need());
+            drop(place);
+            // One that goes on does so for as long as it takes.
+            watched.answers.send_replace(true);
+            merger.drain_all(&mut table).await;
+            all.push((kind, ended, watched.read(), metrics.merge_failures.load(Relaxed)));
+            // Where it was ended that is counted and said, and nothing waits.
+            if ended.0 {
+                assert_eq!((metrics.merges_overtaken.load(Relaxed), merger.failing(), merger.waits()), (1, vec![], Duration::ZERO), "{kind}");
+                assert!(matches!(merger.told.as_slice(), [said] if said.contains("is ended where it was: another writer has taken a commit of it out of the table") && said.contains("(4 files of 4 commits, 4000 rows, the first ")), "{:?}", merger.told);
+                // And what is left of its commits is merged with what is
+                // beside it now.
+                merger.plan(&mut table).await;
+                merger.drain_all(&mut table).await;
+                assert_eq!(table.list_files().await.unwrap().iter().flat_map(|files| files.iter().map(|file| file.rows)).collect::<Vec<_>>(), [4000], "{kind}");
+            }
+        }
+        let right = [("a merge of old files", (true, 0), 0, 0), ("a merge of fresh commits", (true, 0), 0, 0), ("one that has no place", (true, 0), 0, 0)];
+        assert_eq!(all, right, "whether it ended within {:?} of the look, and what memory was still counted; the reads of rows it was given; and the merges that failed", crate::stops::ENDS_WITHIN);
+    }
+
+    /// A merge of old files that is let go of while the thread that writes
+    /// its rows is held is counted to need its memory for as long as that
+    /// thread is there, and what it was fetching ahead is fetched no more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_let_go_of_is_counted_until_the_thread_of_its_rows_has_ended() {
+        a_merge_let_go_of_with_a_thread_held("a part of a merge", "let-go-rows", false).await;
+        // And where the rows have come, none of them is written any more.
+        a_merge_let_go_of_with_a_thread_held("a part of a merge", "let-go-rows-there", true).await;
+    }
+
+    /// And as long as the one that writes its index is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_let_go_of_is_counted_until_the_thread_of_its_index_has_ended() {
+        a_merge_let_go_of_with_a_thread_held("the index of a merge", "let-go-index", false).await;
+    }
+
+    /// And as long as the one is that reads its sources' directories, before
+    /// any of the others is begun.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_let_go_of_is_counted_until_the_thread_of_its_directories_has_ended() {
+        a_merge_let_go_of_with_a_thread_held("the directories of a merge", "let-go-directories", false).await;
+    }
+
+    /// And so is one of files that are all in memory, which has one thread
+    /// that makes the whole file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_of_files_at_hand_let_go_of_is_counted_until_its_thread_has_ended() {
+        a_merge_let_go_of_with_a_thread_held("a merge at hand", "let-go-at-hand", false).await;
+    }
+
+    /// The merger has the bytes of all the table's files, as a server has
+    /// those of its own fresh ones.
+    async fn keeps_its_files(merger: &mut crate::merger::Merger, store: &Store, table: &mut Table) {
+        for file in table.list_files().await.unwrap().iter().flat_map(|files| files.iter()) {
+            let (data, index) = (fetch(store, &file.path).await.unwrap(), fetch(store, &file.index.as_ref().unwrap().path).await.unwrap());
+            let (metadata, tokens) = (Arc::new(footer_of(&data, &file.path).unwrap()), crate::pipeline::BatchTokens::new(Vec::new(), 1, None));
+            let relative_path = file.path.strip_prefix(&store.url_for("")).unwrap().to_string();
+            let (rows, size, min_ts_ns, max_ts_ns) = (file.rows, file.size, file.min_ts_ns, file.max_ts_ns);
+            merger.keep(&mut [crate::sink::StoredFile { relative_path, size, index: None, index_tail: 0, index_blob: None, summary: None, metadata, rows, min_ts_ns, max_ts_ns, day: None, tokens, kept: Some((data, Some(index))), waits: None }]);
+        }
+    }
+
+    /// A merge that is ended for a commit it has lost is under way until the
+    /// last of its threads has ended. Until then its memory is counted, and
+    /// so are the bytes that were kept for it, and its other commits are in no
+    /// other merge.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_ended_for_a_lost_commit_is_under_way_until_its_threads_have_ended() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Duration;
+        for (at, fresh) in [("a merge at hand", true), ("a part of a merge", false)] {
+            let name = format!("overtaken-{fresh}");
+            let (store, _, mut table, mut cfg) = four_old_files(&name).await;
+            if fresh {
+                cfg.policy = Policy { target_rows: 4000, old_target_rows: 0, ..cfg.policy };
+                cfg.keep_bytes = u64::MAX;
+            }
+            let metrics = Arc::new(crate::metrics::Metrics::default());
+            let mut merger = crate::merger::Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+            let places = crate::merger::Places::new(1, 1);
+            merger.share(&places);
+            if fresh {
+                keeps_its_files(&mut merger, &store, &mut table).await;
+            }
+            let held = crate::stops::hold(at, &format!("memory:///{name}/"), 1);
+            merger.plan(&mut table).await;
+            held.reached().await;
+            let counts = || [places.need(), metrics.merge_held_bytes.load(Relaxed), places.old_need()];
+            let before = counts();
+            assert_eq!(before.map(|count| count > 0), [true, fresh, !fresh], "{at}");
+            written_again_by_another(&store, &["ab-00-000000.parquet"]).await;
+            assert!(table.refresh().await.unwrap());
+            for _ in 0..20 {
+                merger.settle(&mut table, None).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!((merger.idle(), merger.reading().len(), counts(), metrics.merges_overtaken.load(Relaxed)), (false, 4, before, 0), "{at}, held");
+            held.let_go();
+            let began = Instant::now();
+            while !merger.idle() {
+                assert!(began.elapsed() < crate::stops::ENDS_WITHIN, "{at}: it is under way {:?} after its thread was let go on", began.elapsed());
+                merger.settle(&mut table, None).await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!((merger.reading().len(), counts(), metrics.merges_overtaken.load(Relaxed), metrics.merge_failures.load(Relaxed)), (0, [0; 3], 1, 0), "{at}");
+        }
+    }
+
+    async fn a_merge_let_go_of_with_a_thread_held(at: &'static str, name: &str, there: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Duration;
+        let (store, watched, mut table, mut cfg) = four_old_files(name).await;
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        cfg.keep_bytes = u64::MAX;
+        let mut merger = crate::merger::Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), None);
+        let places = crate::merger::Places::new(1, 1);
+        merger.share(&places);
+        if at == "a merge at hand" {
+            keeps_its_files(&mut merger, &store, &mut table).await;
+        }
+        // The rows are asked for, and come or do not, and the thread is held.
+        watched.answers.send_replace(there);
+        let (held, walked) = (crate::stops::hold(at, &format!("memory:///{name}/"), 1), crate::stops::count("the terms of a merge", &format!("memory:///{name}/")));
+        merger.plan(&mut table).await;
+        held.reached().await;
+        let began = Instant::now();
+        // By the threads and the task it has beside the one that is held.
+        let beside = matches!(at, "a part of a merge" | "the index of a merge");
+        while beside && ((if there { watched.read() } else { watched.reading() }) < 4 || (at == "a part of a merge" && walked.came() == 0)) {
+            assert!(began.elapsed() < Duration::from_secs(60), "the rows are not asked for");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(if there { 20 } else { 0 })).await;
+        let before = walked.came();
+        let counts = || (places.old_need(), places.need(), metrics.merge_need_bytes.load(Relaxed));
+        let needs = counts();
+        assert!(needs.0 > 0 && needs.1 > 0 && needs.1 == needs.2, "{needs:?}");
+        // The table is closed, which waits for none of it.
+        let began = Instant::now();
+        merger.close(&mut table).await;
+        assert!(merger.idle() && merger.told.is_empty() && began.elapsed() < crate::stops::ENDS_WITHIN, "{:?} {:?}", merger.told, began.elapsed());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!((counts(), watched.reading()), (needs, 0), "what the merge needs in each count, and the reads of rows under way, 100 ms after it was let go of with {at} held");
+        // And the thread goes no further once it can go on, but where it makes
+        // all of the file in one: nothing of it is stored either way.
+        let sent = watched.sent();
+        held.let_go();
+        let began = Instant::now();
+        while counts() != (0, 0, 0) {
+            assert!(began.elapsed() < crate::stops::ENDS_WITHIN, "{at}: {:?} counted {:?} after the thread was let go on", counts(), began.elapsed());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!((held.came(), walked.came() - before, watched.sent() - sent), (1, 0, 0));
+    }
+
+    /// The thread of a merge's index that waits for a step of one of its
+    /// sources' waits no longer once the merge is let go of, whether or not
+    /// the store ever answers, and what the merge holds is given back then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_let_go_of_waits_for_no_step_of_an_index_that_does_not_come() {
+        use std::time::Duration;
+        let name = "let-go-steps";
+        let (store, watched, mut table, _) = four_old_files(name).await;
+        let sources: Vec<MergeSource> = table.list_files().await.unwrap().iter().flat_map(|files| files.iter().cloned()).map(|file| MergeSource { file, kept: None }).collect();
+        assert_eq!(sources.len(), 4);
+        let how = Streaming { whole_index_bytes: 0, index_step_bytes: (1, 300), together: Together::NONE, ..Streaming::default() };
+        // Held as it is about to wait for its fourth step, with the merge
+        // well under way, until the store answers no more.
+        let steps = crate::stops::hold("a step of an index", name, 4);
+        let holds = Arc::new(());
+        let mut merge = Box::pin(Work::new().holding(holds.clone()).whole(merge_streamed_in(&store, sources, Shape::Otel, true, 4, &how, Copying::None)));
+        tokio::select! {
+            biased;
+            _ = &mut merge => panic!("the merge asked for no step of an index"),
+            _ = steps.reached() => {}
+        }
+        watched.answers_of_indexes.send_replace(false);
+        steps.let_go();
+        // It takes what had come, and then waits.
+        let (mut came, mut since) = (0, Instant::now());
+        while watched.reading_indexes() == 0 || since.elapsed() < Duration::from_millis(100) {
+            if steps.came() > came {
+                (came, since) = (steps.came(), Instant::now());
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(Arc::strong_count(&holds) > 1);
+        let began = Instant::now();
+        drop(merge);
+        while Arc::strong_count(&holds) > 1 || watched.reading_indexes() > 0 {
+            assert!(began.elapsed() < crate::stops::ENDS_WITHIN, "the thread waits still, {:?} after the merge was let go of", began.elapsed());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // It may have been about to wait for another when it was told.
+        assert!(steps.came() <= came + 1, "{} steps after {came}", steps.came());
     }
 
     /// A section of an index in the store is read forward a step at a time

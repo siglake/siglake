@@ -59,8 +59,11 @@ pub struct Registry {
     own_bytes: AtomicU64,
     /// The tables that may hold something else than when they were last
     /// measured: those a question has named since, or still holds, and those
-    /// a later version was found of.
-    touched: Mutex<Vec<Arc<Kept>>>,
+    /// a later version was found of. They are not held by it: one that is let
+    /// go of may be among them, where what a question left to be done has
+    /// something of it still, and it is freed then, and not when the next
+    /// question has ended, which is when these are measured.
+    touched: Mutex<Vec<Weak<Kept>>>,
     /// How many have been let go of.
     let_go: AtomicU64,
     /// Where each that was let go of was last seen, for as long as the
@@ -171,14 +174,15 @@ impl Registry {
     /// `one` may hold something else from now on.
     pub(crate) fn touch(&self, one: &Arc<Kept>) {
         if !one.touched.swap(true, Relaxed) {
-            self.touched.lock().expect("the tables touched").push(one.clone());
+            self.touched.lock().expect("the tables touched").push(Arc::downgrade(one));
         }
     }
 
-    /// The tables touched since this was last asked. Each is measured by
-    /// whoever asks ([`Registry::measure`]).
+    /// The tables touched since this was last asked, but for those let go of
+    /// since. Each is measured by whoever asks ([`Registry::measure`]).
     pub(crate) fn touched(&self) -> Vec<Arc<Kept>> {
         let touched = std::mem::take(&mut *self.touched.lock().expect("the tables touched"));
+        let touched: Vec<Arc<Kept>> = touched.iter().filter_map(Weak::upgrade).collect();
         for one in &touched {
             one.touched.store(false, Relaxed);
         }
@@ -1351,6 +1355,44 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What a question left to be done may have something of a table when
+    /// the table is let go of, as the packing of a footer has: it is freed
+    /// all the same, with its store's place, and not when a question that
+    /// is asked after that has ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_let_go_of_is_freed_though_what_a_question_left_to_be_done_has_something_of_it() {
+        let dir = scratch("let-go-freed");
+        let catalog = Catalog::memory();
+        write(&mut written(&catalog, &dir, "one.logs").await, "only", 3).await;
+        made(Some(&catalog), &dir, "two.logs", siglake::batch::Shape::Otel).await;
+        let engine = Engine::with_catalog(&[], &Options { tables_kept: 1, ..Options::default() }, Some(catalog.clone())).unwrap();
+        count(&engine, "one.logs").await.unwrap();
+        let (one, store, left) = {
+            let one = engine.registry.all()[0].table.clone();
+            (Arc::downgrade(&one), one.url().clone(), one.footers.clone())
+        };
+        // A question of it ends with that left: it is to be measured again when the next one ends, which is when
+        // it is let go of, for the table itself no question holds then.
+        assert!(count(&engine, "one.logs").await.unwrap().contains(r#""n":3"#));
+        assert_eq!(has(&engine).await, ["one.logs"]);
+        assert_eq!(engine.registry.touched.lock().unwrap().len(), 1);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while one.strong_count() > 1 {
+            assert!(
+                std::time::Instant::now() < until,
+                "twenty seconds after its question {} still hold the table beside the registry, and its indexes, footers and packs are held by {:?}",
+                one.strong_count() - 1,
+                one.upgrade().map(|it| [Arc::strong_count(&it.indexes), Arc::strong_count(&it.footers), Arc::strong_count(&it.packs)])
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        count(&engine, "two.logs").await.unwrap();
+        assert_eq!(has(&engine).await, ["two.logs"]);
+        assert_eq!((one.strong_count(), engine.ctx.runtime_env().object_store(&store).is_ok()), (0, false));
+        drop(left);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// What a question does goes by the tables it reads and not by how many
     /// the reader has: it goes through none but its own from its beginning
     /// to its answer, whatever it is, and its figures are the same.
@@ -1371,14 +1413,18 @@ pub(crate) mod tests {
             "select body from one.logs where service_name = 'svc-1' order by timestamp desc limit 3",
             "select body from one.logs where word_terms(body, '000007')",
         ];
-        // (Of a question's figures, those that are no times: what was counted.)
+        // (Of a question's figures, those that are no times: what was counted, but for how many reads took longer
+        // than each of so many milliseconds, which goes by the clock as the times do.)
+        let slow: Vec<String> = crate::store::SLOW_MS.iter().flat_map(|limit| [format!("gets_over_{limit}ms"), format!("bodies_over_{limit}ms")]).collect();
         let counted = |answer: &crate::Answer| -> BTreeMap<String, u64> {
             let own = |key: &str| key.strip_prefix("one.logs.").unwrap_or(key).to_string();
-            answer.stats.as_object().unwrap().iter().filter(|(key, _)| !key.ends_with("_us") && !key.ends_with("_ms")).filter_map(|(key, value)| Some((own(key), value.as_u64()?))).collect()
+            answer.stats.as_object().unwrap().iter().filter(|(key, _)| !key.ends_with("_us") && !key.ends_with("_ms") && !slow.contains(key)).filter_map(|(key, value)| Some((own(key), value.as_u64()?))).collect()
         };
         let mut answers: Vec<Vec<(serde_json::Value, BTreeMap<String, u64>)>> = Vec::new();
         for others in [0, names.len()] {
-            let engine = Engine::with_catalog(&[], &Options { target_partitions: 2, ..Options::default() }, Some(catalog.clone())).unwrap();
+            // It sends no read again for being slow, as a reader does unless told: whether it does goes by the
+            // clock, and the second is one read more among those counted.
+            let engine = Engine::with_catalog(&[], &Options { target_partitions: 2, second_request_ms: 0, ..Options::default() }, Some(catalog.clone())).unwrap();
             for name in &names[..others] {
                 count(&engine, name).await.unwrap();
             }
@@ -1625,6 +1671,9 @@ pub(crate) mod tests {
         assert_eq!(has(&engine).await, ["one.logs"]);
         // Something under way holds the footers, and not the table.
         let footers = engine.registry.all()[0].table.footers.clone();
+        // And what goes through all the tables, as the look for later versions does, has the table whole: it is
+        // on the list of those to be measured, and found there, though it was let go of.
+        let _goer = engine.registry.all();
         read("one.logs").await;
         has(&engine).await;
         read("two.logs").await;
@@ -1819,6 +1868,63 @@ pub(crate) mod tests {
             let why = engine.run_within(sql, other()).await.err().unwrap_or_else(|| panic!("{sql} was answered"));
             assert!(matches!(why, Unanswered::NotFor), "{sql}: {why}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where `SIGLAKE_TEST_CATALOG` names a database: while another session
+    /// has the catalog's tables locked, for longer than a statement waits
+    /// there, the reader answers for the table it has read as it does with
+    /// the catalog away, at once and from the version it last saw. It goes on
+    /// from the newest when they are let go of, and leaves nothing waiting
+    /// in the database meanwhile, over the one connection it has.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reader_answers_while_the_catalog_is_locked() {
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let session = |url: String| async move {
+            let (session, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(connection);
+            session
+        };
+        // A database of the test's own: the others have theirs to themselves.
+        let name = format!("own_reader_{}", std::process::id());
+        let own = format!("{}/{name}", url.trim().rsplit_once('/').unwrap().0);
+        let first = session(url.trim().to_string()).await;
+        first.batch_execute(&format!("CREATE DATABASE {name}")).await.unwrap();
+        let dir = scratch("locked");
+        let lock_wait = std::time::Duration::from_secs(1);
+        let made_by = Catalog::postgres(&own);
+        made(Some(&made_by), &dir, "acme.logs", siglake::batch::Shape::Otel).await;
+        let reads = Catalog::postgres_waiting(&format!("{own}?application_name=reader"), lock_wait);
+        let engine = Engine::with_catalog(&[], &Options::default(), Some(reads)).unwrap();
+        let sql = "select count(*) from acme.logs";
+        engine.run(sql).await.unwrap();
+        let following = engine.follow(std::time::Duration::from_millis(100));
+
+        let (holder, looker) = (session(own.clone()).await, session(own.clone()).await);
+        holder.batch_execute("BEGIN; LOCK TABLE iceberg_tables IN ACCESS EXCLUSIVE MODE").await.unwrap();
+        let (from, before) = (std::time::Instant::now(), siglake::catalog::locks_waited_out());
+        let mut most = 0.0f64;
+        while from.elapsed() < lock_wait * 4 {
+            let asked = std::time::Instant::now();
+            engine.run(sql).await.unwrap_or_else(|why| panic!("{:?}: {why}", from.elapsed()));
+            assert!(asked.elapsed() < lock_wait / 2, "{:?}", asked.elapsed());
+            let seen = looker.query("SELECT extract(epoch FROM clock_timestamp() - query_start)::float8, cardinality(pg_blocking_pids(pid)) > 0 FROM pg_stat_activity WHERE application_name = 'reader'", &[]).await.unwrap();
+            assert_eq!(seen.len(), 1);
+            most = most.max(seen.iter().filter(|row| row.get(1)).map(|row| row.get(0)).fold(0.0, f64::max));
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(most > 0.5 && most < 1.5, "{most} s");
+        assert!(siglake::catalog::locks_waited_out() >= before + 2);
+        // One it has not read is told to ask again, as with the catalog away.
+        let unread = engine.run_within("select count(*) from acme.others", Within::default()).await.err().expect("no table was read by that name");
+        assert!(matches!(unread, Unanswered::Away(_)), "{unread}");
+        holder.batch_execute("ROLLBACK").await.unwrap();
+        let unread = engine.run_within("select count(*) from acme.others", Within::default()).await.err().expect("there is no such table");
+        assert!(!matches!(unread, Unanswered::Away(_)), "{unread}");
+        engine.run(sql).await.unwrap();
+        following.abort();
+        drop((engine, holder, looker, made_by));
+        first.batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)")).await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -389,7 +389,7 @@
       "        }",
       "        Ok(Some(later.unwrap_or_else(|| self.state.clone())))"
     ],
-    "new": "        Self::load_latest(&self.store, Some(version)).await"
+    "new": "        Self::load_latest(&self.store, Some(_version)).await"
   },
   {
     "name": "a-look-for-others-commits-is-not-sure",
@@ -421,8 +421,8 @@
     "name": "a-taken-name-is-not-read",
     "file": "src/iceberg.rs",
     "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
-    "old": "    if !put_new(store, key, body.clone()).await? && get(store, key).await?.as_deref() != Some(&body[..]) {",
-    "new": "    if !put_new(store, key, body.clone()).await? {"
+    "old": "            Some(there) if there[..] == body[..] => {}",
+    "new": "            Some(there) if there[..] == body[..] => return Ok(Put::Not),"
   },
   {
     "name": "the-newest-is-taken-away",
@@ -524,12 +524,14 @@
     "file": "src/iceberg.rs",
     "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
     "old": [
-      "        if self.store.pointer.is_some() || (later.is_none() && !sure) {",
-      "            return Ok(later);"
+      "        if let Some(pointer) = &self.store.pointer {",
+      "            return Ok(match self.named_now(pointer).await? {",
+      "                Named::Another(named) if"
     ],
     "new": [
-      "        if later.is_none() && !sure {",
-      "            return Ok(later);"
+      "        if let Some(pointer) = self.store.pointer.as_ref().filter(|_| false) {",
+      "            return Ok(match self.named_now(pointer).await? {",
+      "                Named::Another(named) if"
     ]
   },
   {
@@ -594,30 +596,30 @@
   {
     "name": "the-record-does-not-say-yes",
     "file": "src/iceberg.rs",
-    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
-    "old": "let ours = latest.has_snapshot(snapshot_id) || recorded.unwrap_or(landed.behind);",
-    "new": "let ours = latest.has_snapshot(snapshot_id) || (recorded.is_none() && landed.behind);"
+    "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on a_writer_whose_answer_was_lost_is_told",
+    "old": "                Some(true) => Became::Made,",
+    "new": "                Some(true) if latest.has_snapshot(snapshot_id) => Became::Made,"
   },
   {
     "name": "the-record-does-not-say-no",
     "file": "src/iceberg.rs",
     "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
-    "old": "let ours = latest.has_snapshot(snapshot_id) || recorded.unwrap_or(landed.behind);",
-    "new": "let ours = latest.has_snapshot(snapshot_id) || recorded == Some(true) || landed.behind;"
+    "old": "                None if landed.behind => Became::Made,",
+    "new": "                _ if landed.behind => Became::Made,"
   },
   {
     "name": "a-commit-without-a-record-is-made-again-where-it-is-behind",
     "file": "src/iceberg.rs",
     "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
-    "old": "let ours = latest.has_snapshot(snapshot_id) || recorded.unwrap_or(landed.behind);",
-    "new": "let ours = latest.has_snapshot(snapshot_id) || recorded.unwrap_or(false);"
+    "old": "None if landed.behind => Became::Made,",
+    "new": "None if false => Became::Made,"
   },
   {
     "name": "a-merge-behind-is-tried-again",
     "file": "src/iceberg.rs",
     "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
-    "old": "let ours = latest.has_snapshot(snapshot_id) || landed.behind;",
-    "new": "let ours = latest.has_snapshot(snapshot_id);"
+    "old": "let became = match landed.behind {",
+    "new": "let became = match false {"
   },
   {
     "name": "gone-with-none-above-is-believed-made",
@@ -870,75 +872,19 @@
     "file": "src/iceberg.rs",
     "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
     "old": [
-      "            if drop_superseded(&mut doc, cutoff_ms) == 0 {",
-      "                return Ok(None);",
-      "            }",
-      "            let timestamp = now_ms().max(base.i64_field(\"last-updated-ms\") + 1);",
-      "            doc[\"last-updated-ms\"] = json!(timestamp);",
-      "            push_bounded(",
-      "                &mut doc[\"metadata-log\"],",
-      "                json!({",
-      "                    \"timestamp-ms\": base.i64_field(\"last-updated-ms\"),",
-      "                    \"metadata-file\": base.metadata_url(&self.store),",
-      "                }),",
-      "                KEEP_METADATA_LOG,",
-      "            );",
-      "            let version = base.version + 1;",
-      "            let snapshot_id = base.current_snapshot().and_then(|s| s.get(\"snapshot-id\")?.as_i64()).unwrap_or(-1);",
-      "            let body = doc.to_string().into_bytes();",
-      "            let metadata_bytes = body.len() as u64;",
-      "            let begun = Known::now();",
-      "            let mut again = TriedAgain::default();",
-      "            let landed = loop {",
-      "                match put_version(&self.store, Some(base), version, body.clone()).await {",
-      "                    Ok(landed) => break landed,",
-      "                    Err(err) => {",
-      "                        again.say(format_args!(\"commit of metadata version {version}\"), &err);",
-      "                        tokio::time::sleep(TriedAgain::EVERY).await;",
-      "                    }",
-      "                }",
-      "            };",
-      "            let outcome = CommitOutcome { version, snapshot_id, conflicts, metadata_bytes, ..Default::default() };",
-      "            if landed.landed {",
-      "                let (manifests, aggregates) = (base.manifests.clone(), base.aggregates.clone());",
-      "                self.state = TableState { version, doc, manifests, aggregates, location: landed.location };",
       "                self.known.set(begun);",
-      ""
+      "                let (file_list_ns, file_list_bytes) = self.publish().await;",
+      "                return Ok(Some(CommitOutcome { file_list_ns, file_list_bytes, ..outcome }));",
+      "            };",
+      "",
+      "            // Taken by another, or by this put, whose answer was lost: the"
     ],
     "new": [
-      "            if drop_superseded(&mut doc, cutoff_ms) == 0 {",
-      "                return Ok(None);",
-      "            }",
-      "            let timestamp = now_ms().max(base.i64_field(\"last-updated-ms\") + 1);",
-      "            doc[\"last-updated-ms\"] = json!(timestamp);",
-      "            push_bounded(",
-      "                &mut doc[\"metadata-log\"],",
-      "                json!({",
-      "                    \"timestamp-ms\": base.i64_field(\"last-updated-ms\"),",
-      "                    \"metadata-file\": base.metadata_url(&self.store),",
-      "                }),",
-      "                KEEP_METADATA_LOG,",
-      "            );",
-      "            let version = base.version + 1;",
-      "            let snapshot_id = base.current_snapshot().and_then(|s| s.get(\"snapshot-id\")?.as_i64()).unwrap_or(-1);",
-      "            let body = doc.to_string().into_bytes();",
-      "            let metadata_bytes = body.len() as u64;",
-      "            let begun = Known::now();",
-      "            let mut again = TriedAgain::default();",
-      "            let landed = loop {",
-      "                match put_version(&self.store, Some(base), version, body.clone()).await {",
-      "                    Ok(landed) => break landed,",
-      "                    Err(err) => {",
-      "                        again.say(format_args!(\"commit of metadata version {version}\"), &err);",
-      "                        tokio::time::sleep(TriedAgain::EVERY).await;",
-      "                    }",
-      "                }",
+      "                let (file_list_ns, file_list_bytes) = self.publish().await;",
+      "                return Ok(Some(CommitOutcome { file_list_ns, file_list_bytes, ..outcome }));",
       "            };",
-      "            let outcome = CommitOutcome { version, snapshot_id, conflicts, metadata_bytes, ..Default::default() };",
-      "            if landed.landed {",
-      "                let (manifests, aggregates) = (base.manifests.clone(), base.aggregates.clone());",
-      "                self.state = TableState { version, doc, manifests, aggregates, location: landed.location };",
-      ""
+      "",
+      "            // Taken by another, or by this put, whose answer was lost: the"
     ]
   },
   {
@@ -946,99 +892,17 @@
     "file": "src/iceberg.rs",
     "by": "core: every_kind_of_commit a_commit_at_a_name what_another_handle a_version_whose_forerunner a_put_whose_answer a_version_under_the_tables_line a_run_of_versions_up_to two_versions_apart_side_by_side a_table_kept_in_a_catalog_asks a_table_kept_in_a_catalog_is_retired a_commit_that_bears_a_logs_record a_look_after_a_put_reads a_handle_that_was_quiet a_logs_record_is_kept an_expiry_and_a_property_built_on",
     "old": [
-      "            let changes = change(&base.doc)?;",
-      "            if changes.is_empty() {",
-      "                return Ok(None);",
-      "            }",
-      "            let mut doc = base.doc.clone();",
-      "            if !doc[\"properties\"].is_object() {",
-      "                doc[\"properties\"] = json!({});",
-      "            }",
-      "            let properties = doc[\"properties\"].as_object_mut().expect(\"an object\");",
-      "            for (name, value) in changes {",
-      "                match value {",
-      "                    Some(value) => properties.insert(name, json!(value)),",
-      "                    None => properties.remove(&name),",
-      "                };",
-      "            }",
-      "            let timestamp = now_ms().max(base.i64_field(\"last-updated-ms\") + 1);",
-      "            doc[\"last-updated-ms\"] = json!(timestamp);",
-      "            push_bounded(",
-      "                &mut doc[\"metadata-log\"],",
-      "                json!({",
-      "                    \"timestamp-ms\": base.i64_field(\"last-updated-ms\"),",
-      "                    \"metadata-file\": base.metadata_url(&self.store),",
-      "                }),",
-      "                KEEP_METADATA_LOG,",
-      "            );",
-      "            let version = base.version + 1;",
-      "            let snapshot_id = base.current_snapshot().and_then(|s| s.get(\"snapshot-id\")?.as_i64()).unwrap_or(-1);",
-      "            let body = doc.to_string().into_bytes();",
-      "            let metadata_bytes = body.len() as u64;",
-      "            let begun = Known::now();",
-      "            let mut again = TriedAgain::default();",
-      "            let landed = loop {",
-      "                match put_version(&self.store, Some(base), version, body.clone()).await {",
-      "                    Ok(landed) => break landed,",
-      "                    Err(err) => {",
-      "                        again.say(format_args!(\"commit of metadata version {version}\"), &err);",
-      "                        tokio::time::sleep(TriedAgain::EVERY).await;",
-      "                    }",
-      "                }",
-      "            };",
-      "            let outcome = CommitOutcome { version, snapshot_id, conflicts, metadata_bytes, ..Default::default() };",
-      "            if landed.landed {",
-      "                let (manifests, aggregates) = (base.manifests.clone(), base.aggregates.clone());",
-      "                self.state = TableState { version, doc, manifests, aggregates, location: landed.location };",
       "                self.known.set(begun);",
-      ""
+      "                let (file_list_ns, file_list_bytes) = self.publish().await;",
+      "                return Ok(Some(CommitOutcome { file_list_ns, file_list_bytes, ..outcome }));",
+      "            };",
+      "            // Version taken: by this put, when only its response was lost,"
     ],
     "new": [
-      "            let changes = change(&base.doc)?;",
-      "            if changes.is_empty() {",
-      "                return Ok(None);",
-      "            }",
-      "            let mut doc = base.doc.clone();",
-      "            if !doc[\"properties\"].is_object() {",
-      "                doc[\"properties\"] = json!({});",
-      "            }",
-      "            let properties = doc[\"properties\"].as_object_mut().expect(\"an object\");",
-      "            for (name, value) in changes {",
-      "                match value {",
-      "                    Some(value) => properties.insert(name, json!(value)),",
-      "                    None => properties.remove(&name),",
-      "                };",
-      "            }",
-      "            let timestamp = now_ms().max(base.i64_field(\"last-updated-ms\") + 1);",
-      "            doc[\"last-updated-ms\"] = json!(timestamp);",
-      "            push_bounded(",
-      "                &mut doc[\"metadata-log\"],",
-      "                json!({",
-      "                    \"timestamp-ms\": base.i64_field(\"last-updated-ms\"),",
-      "                    \"metadata-file\": base.metadata_url(&self.store),",
-      "                }),",
-      "                KEEP_METADATA_LOG,",
-      "            );",
-      "            let version = base.version + 1;",
-      "            let snapshot_id = base.current_snapshot().and_then(|s| s.get(\"snapshot-id\")?.as_i64()).unwrap_or(-1);",
-      "            let body = doc.to_string().into_bytes();",
-      "            let metadata_bytes = body.len() as u64;",
-      "            let begun = Known::now();",
-      "            let mut again = TriedAgain::default();",
-      "            let landed = loop {",
-      "                match put_version(&self.store, Some(base), version, body.clone()).await {",
-      "                    Ok(landed) => break landed,",
-      "                    Err(err) => {",
-      "                        again.say(format_args!(\"commit of metadata version {version}\"), &err);",
-      "                        tokio::time::sleep(TriedAgain::EVERY).await;",
-      "                    }",
-      "                }",
+      "                let (file_list_ns, file_list_bytes) = self.publish().await;",
+      "                return Ok(Some(CommitOutcome { file_list_ns, file_list_bytes, ..outcome }));",
       "            };",
-      "            let outcome = CommitOutcome { version, snapshot_id, conflicts, metadata_bytes, ..Default::default() };",
-      "            if landed.landed {",
-      "                let (manifests, aggregates) = (base.manifests.clone(), base.aggregates.clone());",
-      "                self.state = TableState { version, doc, manifests, aggregates, location: landed.location };",
-      ""
+      "            // Version taken: by this put, when only its response was lost,"
     ]
   },
   {
@@ -1095,14 +959,14 @@
     "file": "src/iceberg.rs",
     "by": "core: a_commit_of_no_rows_that_meets_anothers_commit_loses_neither",
     "old": [
-      "            // Our own put landed and only its response was lost, when the",
-      "            // version is the document we sent.",
+      "            // Taken by another, or by this put, whose answer was lost: the",
+      "            // version is then the document we sent.",
       "            let ours = latest.version == version && latest.doc == doc;",
       ""
     ],
     "new": [
-      "            // Our own put landed and only its response was lost, when the",
-      "            // version is the document we sent.",
+      "            // Taken by another, or by this put, whose answer was lost: the",
+      "            // version is then the document we sent.",
       "            let ours = latest.version == version;",
       ""
     ]
@@ -1952,8 +1816,8 @@
     "name": "a-spare-thread-sleeps-with-what-gave-way-on-it",
     "file": "query/src/server/at_work.rs",
     "by": "reader: a_task_that_gave_way_on_a_thread_goes_on_while_the_thread_sleeps",
-    "old": "            tokio::task::block_in_place(|| {});\n",
-    "new": "            if false { tokio::task::block_in_place(|| {}); }\n"
+    "old": "                tokio::task::block_in_place(|| {\n                    #[cfg(test)]\n                    this.lot.is_late();\n                });\n",
+    "new": "                if false {\n                tokio::task::block_in_place(|| {\n                    #[cfg(test)]\n                    this.lot.is_late();\n                });\n                }\n"
   },
   {
     "name": "a-spare-thread-wakes-no-other-before-it-sleeps",
@@ -1961,6 +1825,13 @@
     "by": "reader: a_task_that_gave_way_on_a_thread_goes_on_while_the_thread_sleeps",
     "old": "            tokio::spawn(async {});\n            tokio::spawn(async {});\n",
     "new": "            if false { tokio::spawn(async {});\n            tokio::spawn(async {}); }\n"
+  },
+  {
+    "name": "a-spare-thread-sleeps-though-another-runs-its-worker",
+    "file": "query/src/server/at_work.rs",
+    "by": "reader: a_thread_that_another_has_come_for_the_worker_of_does_not_sleep_in_its_place",
+    "old": "                if has_its_worker() {\n",
+    "new": "                if true || has_its_worker() {\n"
   },
   {
     "name": "a-distinct-count-grows-its-table-without-asking",
@@ -2087,6 +1958,13 @@
     "by": "reader: steps_that_take_turns_are_refused_only_where_there_is_no_room_for_one_alone the_parts_of_a_grouping_take_turns_where_there_is_no_room_for_all_at_once",
     "old": "                Err(_) if others > 0 && began.elapsed() < IN_TURN => {",
     "new": "                Err(_) if others > 0 && began.elapsed() < IN_TURN && false => {"
+  },
+  {
+    "name": "a-step-that-is-done-in-the-middle-of-a-look-is-not-waited-for",
+    "file": "query/src/asked.rs",
+    "by": "reader: a_step_that_looks_for_room_as_the_one_before_it_is_done_is_not_refused",
+    "old": "                let others = self.in_turn.load(SeqCst);\n                let tried = room.tried(bytes)?;\n",
+    "new": "                let tried = room.tried(bytes)?;\n                let others = self.in_turn.load(SeqCst);\n"
   },
   {
     "name": "a-question-begun-again-waits-holding-what-it-had",
@@ -2793,8 +2671,8 @@
     "name": "the-memory-of-the-one-whose-turn-it-is-is-taken-by-others",
     "file": "src/merger.rs",
     "by": "core: memory_is_kept_for_the_one_whose_turn_it_is_while_a_server_catches_up",
-    "old": "self.old_under_way >= room || kept || ",
-    "new": "self.old_under_way >= room || "
+    "old": "task.old && self.old_under_way < room && !kept {",
+    "new": "task.old && self.old_under_way < room {"
   },
   {
     "name": "a-table-is-planned-again-for-what-has-no-room-yet",
@@ -3073,5 +2951,2620 @@
     "by": "core: the_rows_another_writer_left_say_nothing_of_whether_a_tables_own_come_down",
     "old": "let Rows { own_waiting, own_owed, .. } = rows;",
     "new": "let Rows { own_waiting, owed: own_owed, .. } = rows;"
+  },
+  {
+    "name": "a-commit-the-table-says-nothing-of-is-not-taken-for-one-that-was-not-made",
+    "file": "src/iceberg.rs",
+    "by": "core: writers_whose_answers_are_lost_by_chance_lose_no_row_and_double_none",
+    "old": [
+      "            return Became::NotMade;",
+      "        }",
+      "        Became::NotKnown",
+      "    }"
+    ],
+    "new": [
+      "            return Became::NotMade;",
+      "        }",
+      "        Became::NotMade",
+      "    }"
+    ]
+  },
+  {
+    "name": "rows-that-may-be-in-the-table-are-not-put-in-again",
+    "file": "src/iceberg.rs",
+    "by": "core: rows_without_a_log_that_are_merged_while_their_answer_is_lost_are_in_the_table_once",
+    "old": "                _ => latest.became(&unanswered, snapshot_id, parent, written.iter().map(|(listed, _)| listed.path.as_str()), std::iter::empty()),",
+    "new": [
+      "                _ => match latest.became(&unanswered, snapshot_id, parent, written.iter().map(|(listed, _)| listed.path.as_str()), std::iter::empty()) {",
+      "                    Became::NotKnown => Became::NotMade,",
+      "                    known => known,",
+      "                },"
+    ]
+  },
+  {
+    "name": "what-rows-that-may-be-in-the-table-stored-stays",
+    "file": "src/iceberg.rs",
+    "by": "core: what_a_commit_stored_that_is_not_known_stays_for_the_version_that_names_it",
+    "old": [
+      "                discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;",
+      "                self.looks = LOOKS_AFTER_ANOTHER;",
+      "                let (from, to) = files"
+    ],
+    "new": [
+      "                discard_attempts(&self.store, snapshot_id, conflicts + 1, &tag).await;",
+      "                self.looks = LOOKS_AFTER_ANOTHER;",
+      "                let (from, to) = files"
+    ]
+  },
+  {
+    "name": "what-a-change-that-may-be-in-the-table-stored-stays",
+    "file": "src/iceberg.rs",
+    "by": "core: what_a_commit_stored_that_is_not_known_stays_for_the_version_that_names_it",
+    "old": [
+      "                discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;",
+      "                self.looks = LOOKS_AFTER_ANOTHER;",
+      "                let what = format_args!(\"None of the"
+    ],
+    "new": [
+      "                discard_attempts(&self.store, snapshot_id, conflicts + 1, &tag).await;",
+      "                self.looks = LOOKS_AFTER_ANOTHER;",
+      "                let what = format_args!(\"None of the"
+    ]
+  },
+  {
+    "name": "a-try-that-was-not-answered-is-noted",
+    "file": "src/iceberg.rs",
+    "by": "core: rows_without_a_log_are_in_the_table_once_when_their_answer_is_lost_for_a_hundred_versions",
+    "old": [
+      "    if swapped.as_ref().is_err_and(crate::catalog::may_have_been_made) {",
+      "        unanswered.0.push(location.clone());",
+      "    }",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-try-that-was-not-answered-is-noted-without-a-catalog",
+    "file": "src/iceberg.rs",
+    "by": "core: without_a_catalog_rows_without_a_log_are_in_the_table_once_when_their_version_was_retired",
+    "old": [
+      "                    unanswered.0.push(store.url_for(&format!(\"metadata/v{version}.metadata.json\")));",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-commit-with-a-manifest-of-its-own-in-the-table-was-made",
+    "file": "src/iceberg.rs",
+    "by": "core: a_writer_whose_answer_was_lost_is_told_that_its_commit_is_made_or_that_it_is_not_known",
+    "old": [
+      "        if put.any(|path| here.contains(path)) {",
+      "            return Became::Made;",
+      "        }",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-commit-that-took-nothing-out-was-not-made",
+    "file": "src/iceberg.rs",
+    "by": "core: a_try_that_never_came_to_the_catalog_is_made_again",
+    "old": "        if gone.any(|path| here.contains(path)) || self.reaches(parent) {",
+    "new": "        if self.reaches(parent) {"
+  },
+  {
+    "name": "a-commit-that-no-snapshot-since-names-was-not-made",
+    "file": "src/iceberg.rs",
+    "by": "core: a_try_that_never_came_to_the_catalog_is_made_again",
+    "old": "        if gone.any(|path| here.contains(path)) || self.reaches(parent) {",
+    "new": "        if gone.any(|path| here.contains(path)) {"
+  },
+  {
+    "name": "a-server-goes-on-after-rows-that-may-be-in-the-table",
+    "file": "src/commit.rs",
+    "by": "core: a_server_without_a_log_goes_on_after_rows_of_which_it_is_not_known_whether_they_are_in_the_table",
+    "old": "Err(err) if record.is_none() && err.is::<NotKnown>() => {",
+    "new": "Err(err) if false && record.is_none() && err.is::<NotKnown>() => {"
+  },
+  {
+    "name": "rows-that-may-be-in-the-table-are-not-counted-as-committed",
+    "file": "src/commit.rs",
+    "by": "core: a_server_without_a_log_goes_on_after_rows_of_which_it_is_not_known_whether_they_are_in_the_table",
+    "old": [
+      "            if known {",
+      "                metrics.commits"
+    ],
+    "new": [
+      "            if known || rows > 0 {",
+      "                metrics.commits"
+    ]
+  },
+  {
+    "name": "a-commit-is-not-looked-for-in-the-logs-of-the-versions-since",
+    "file": "src/iceberg.rs",
+    "by": "core: a_writer_whose_answer_was_lost_is_told_that_its_commit_is_made_or_that_it_is_not_known a_try_that_never_came_to_the_catalog_is_made_again merges_and_a_fold_put_in_together",
+    "old": "let Some(place) = newest.location.clone().filter(|_| store.pointer.is_some()) else { return Ok(None) };",
+    "new": "let Some(place) = newest.location.clone().filter(|_| false) else { return Ok(None) };"
+  },
+  {
+    "name": "a-commit-is-looked-for-in-the-newest-versions-log-alone",
+    "file": "src/iceberg.rs",
+    "by": "core: a_writer_whose_answer_was_lost_is_told_that_its_commit_is_made_or_that_it_is_not_known",
+    "old": "filter(|(from, _)| version < *from && *from < reached) else { return Ok(None) };",
+    "new": "filter(|(from, _)| version < *from && *from < reached && reached == 0) else { return Ok(None) };"
+  },
+  {
+    "name": "of-the-tries-not-answered-the-last-alone-is-remembered",
+    "file": "src/iceberg.rs",
+    "by": "core: a_swap_that_lands_before_the_next_is_known_by_its_own_name",
+    "old": "        unanswered.0.push(location.clone());",
+    "new": "        unanswered.0 = vec![location.clone()];"
+  },
+  {
+    "name": "a-merge-of-which-it-is-not-known-is-said-to-be-tried-again",
+    "file": "src/merger.rs",
+    "by": "core: merges_and_a_fold_put_in_together",
+    "old": "    if err.is::<crate::iceberg::NotKnown>() {",
+    "new": "    if false && err.is::<crate::iceberg::NotKnown>() {"
+  },
+  {
+    "name": "a-commit-the-logs-say-nothing-of-is-not-taken-for-one-that-was-not-made",
+    "file": "src/iceberg.rs",
+    "by": "core: a_writer_whose_answer_was_lost_is_told_that_its_commit_is_made_or_that_it_is_not_known a_server_without_a_log_goes_on",
+    "old": "                Ok(None) => return Became::NotKnown,",
+    "new": "                Ok(None) => return Became::NotMade,"
+  },
+  {
+    "name": "a-record-that-is-not-there-says-no-though-the-snapshot-is",
+    "file": "src/iceberg.rs",
+    "by": "core: rows_whose_logs_record_was_taken_out_are_in_the_table_once_when_their_answer_is_lost",
+    "old": "                None if landed.behind => Became::Made,",
+    "new": [
+      "                None if landed.behind => Became::Made,",
+      "                Some(false) => Became::NotMade,"
+    ]
+  },
+  {
+    "name": "a-record-that-is-not-there-says-no-before-the-logs-are-asked",
+    "file": "src/iceberg.rs",
+    "by": "core: rows_whose_logs_record_was_taken_out_are_in_the_table_once_when_their_answer_is_lost",
+    "old": "                Became::NotKnown => match self.asked_of_the_logs(&latest, version, &unanswered).await {",
+    "new": [
+      "                Became::NotKnown if log.is_some() => Became::NotMade,",
+      "                Became::NotKnown => match self.asked_of_the_logs(&latest, version, &unanswered).await {"
+    ]
+  },
+  {
+    "name": "a-record-that-is-not-there-says-nothing",
+    "file": "src/iceberg.rs",
+    "by": "core: rows_whose_logs_record_was_taken_out_are_in_the_table_once_when_their_answer_is_lost",
+    "old": "                    Became::NotKnown if log.is_some() => Became::NotMade,",
+    "new": "                    Became::NotKnown if false => Became::NotMade,"
+  },
+  {
+    "name": "a-log-that-begins-before-a-version-and-does-not-name-it-says-it-was-another",
+    "file": "src/iceberg.rs",
+    "by": "core: a_gap_in_the_logs_of_the_versions_since_is_not_taken_for_a_commit_that_was_not_made",
+    "old": "        if log.iter().any(|(at, _)| *at == version) {",
+    "new": "        if log.iter().any(|(at, _)| *at <= version) {"
+  },
+  {
+    "name": "a-log-that-names-its-own-version-is-followed-round",
+    "file": "src/iceberg.rs",
+    "by": "core: a_gap_in_the_logs_of_the_versions_since_is_not_taken_for_a_commit_that_was_not_made",
+    "old": "filter(|(from, _)| version < *from && *from < reached) else { return Ok(None) };",
+    "new": "filter(|(from, _)| version < *from) else { return Ok(None) };"
+  },
+  {
+    "name": "a-commit-whose-every-try-was-answered-was-not-made",
+    "file": "src/iceberg.rs",
+    "by": "core: a_commit_that_lost_its_turn_with_every_try_answered_is_made_again_however_late",
+    "old": [
+      "        if unanswered.0.is_empty() {",
+      "            return Became::NotMade;",
+      "        }",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-try-that-was-never-sent-is-noted-as-not-answered",
+    "file": "src/iceberg.rs",
+    "by": "core: a_commit_that_was_never_sent_is_made_again_however_late",
+    "old": "    if pointer.catalog.current(&pointer.table).await?.as_deref() != base {",
+    "new": [
+      "    let asked = pointer.catalog.current(&pointer.table).await;",
+      "    if asked.is_err() {",
+      "        unanswered.0.push(store.url_for(&crate::catalog::metadata_name(version)));",
+      "    }",
+      "    if asked?.as_deref() != base {"
+    ]
+  },
+  {
+    "name": "a-swap-there-was-no-connection-for-may-have-been-made",
+    "file": "src/catalog.rs",
+    "by": "core: a_swap_that_was_never_sent_or_was_refused_was_not_made",
+    "old": "    !err.is::<NotSent>() && !err.chain()",
+    "new": "    !err.chain()"
+  },
+  {
+    "name": "a-swap-the-database-refused-may-have-been-made",
+    "file": "src/iceberg.rs",
+    "by": "core: a_commit_the_database_refuses_is_not_one_that_may_have_been_made",
+    "old": "    if swapped.as_ref().is_err_and(crate::catalog::may_have_been_made) {",
+    "new": "    if swapped.is_err() {"
+  },
+  {
+    "name": "a-store-that-is-away-leaves-a-commit-in-doubt",
+    "file": "src/iceberg.rs",
+    "by": "core: a_store_that_does_not_give_a_version_out_is_asked_again_and_not_for_ever_where_it_says_that_one_may_not",
+    "old": "                    if refused.is_some_and(|since| since.elapsed() >= REFUSED_FOR) {",
+    "new": "                    if true {"
+  },
+  {
+    "name": "a-version-one-may-not-read-is-asked-for-without-end",
+    "file": "src/iceberg.rs",
+    "by": "core: a_store_that_does_not_give_a_version_out_is_asked_again_and_not_for_ever_where_it_says_that_one_may_not",
+    "old": "                    if refused.is_some_and(|since| since.elapsed() >= REFUSED_FOR) {",
+    "new": "                    if false {"
+  },
+  {
+    "name": "a-change-the-logs-say-was-not-made-is-not-known",
+    "file": "src/iceberg.rs",
+    "by": "core: a_change_that_never_came_and_whose_files_another_took_is_told_that_they_are_taken",
+    "old": "                Became::NotKnown => self.asked_of_the_logs(&latest, version, &unanswered).await,",
+    "new": [
+      "                Became::NotKnown => match self.asked_of_the_logs(&latest, version, &unanswered).await {",
+      "                    Became::NotMade => Became::NotKnown,",
+      "                    said => said,",
+      "                },"
+    ]
+  },
+  {
+    "name": "the-logs-are-not-asked-for-a-change-of-files",
+    "file": "src/iceberg.rs",
+    "by": "core: a_writer_whose_answer_was_lost_is_told_that_its_commit_is_made_or_that_it_is_not_known",
+    "old": "                Became::NotKnown => self.asked_of_the_logs(&latest, version, &unanswered).await,",
+    "new": "                Became::NotKnown => Became::NotKnown,"
+  },
+  {
+    "name": "the-logs-are-not-asked-for-rows",
+    "file": "src/iceberg.rs",
+    "by": "core: a_writer_whose_answer_was_lost_is_told_that_its_commit_is_made_or_that_it_is_not_known",
+    "old": "                Became::NotKnown => match self.asked_of_the_logs(&latest, version, &unanswered).await {",
+    "new": "                Became::NotKnown => match Became::NotKnown {"
+  },
+  {
+    "name": "a-name-taken-and-free-again-was-anothers",
+    "file": "src/iceberg.rs",
+    "by": "core: without_a_catalog_a_name_taken_and_free_again_may_have_been_the_commits_own",
+    "old": "            None => return Ok(Put::Gone),",
+    "new": "            None => return Ok(Put::Not),"
+  },
+  {
+    "name": "the-oldest-snapshot-named-is-the-tables-first",
+    "file": "src/iceberg.rs",
+    "by": "core: the_rows_of_a_tables_first_commit_are_in_it_once_when_its_answer_is_lost",
+    "old": "                None => return false,\n            }\n        }\n        false",
+    "new": "                None => return parent.is_none(),\n            }\n        }\n        false"
+  },
+  {
+    "name": "a-commit-is-known-by-the-first-of-its-manifests-alone",
+    "file": "src/iceberg.rs",
+    "by": "core: a_commit_of_several_manifests_is_known_by_any_of_them",
+    "old": "        if put.any(|path| here.contains(path)) {",
+    "new": "        if put.next().is_some_and(|path| here.contains(path)) {"
+  },
+  {
+    "name": "an-answer-lost-at-one-version-is-carried-to-the-next",
+    "file": "src/iceberg.rs",
+    "by": "core: an_answer_lost_at_one_version_leaves_no_doubt_at_the_next",
+    "old": [
+      "            let begun = Known::now();",
+      "            let mut unanswered = Unanswered::default();",
+      "            let of = if log.is_some()"
+    ],
+    "new": [
+      "            let begun = Known::now();",
+      "            let mut unanswered = Unanswered((0..conflicts).map(|_| crate::catalog::metadata_name(version)).collect());",
+      "            let of = if log.is_some()"
+    ]
+  },
+  {
+    "name": "an-answer-lost-at-one-version-is-carried-to-the-next-of-a-change-of-files",
+    "file": "src/iceberg.rs",
+    "by": "core: an_answer_lost_at_one_version_leaves_no_doubt_at_the_next",
+    "old": [
+      "            let begun = Known::now();",
+      "            let mut unanswered = Unanswered::default();",
+      "            let (landed, latest) = match self.put_and_see(version, body, &mut unanswered, CommitOf::Other)"
+    ],
+    "new": [
+      "            let begun = Known::now();",
+      "            let mut unanswered = Unanswered((0..conflicts).map(|_| crate::catalog::metadata_name(version)).collect());",
+      "            let (landed, latest) = match self.put_and_see(version, body, &mut unanswered, CommitOf::Other)"
+    ]
+  },
+  {
+    "name": "the-bytes-of-rows-that-may-not-be-in-the-table-are-kept-for-a-merge",
+    "file": "src/commit.rs",
+    "by": "core: a_server_without_a_log_goes_on_after_rows_of_which_it_is_not_known_whether_they_are_in_the_table",
+    "old": [
+      "                if known {",
+      "                    merger.keep(&mut batch);"
+    ],
+    "new": [
+      "                if known || rows > 0 {",
+      "                    merger.keep(&mut batch);"
+    ]
+  },
+  {
+    "name": "rows-are-put-in-a-version-that-bears-another-record-of-their-log",
+    "file": "src/iceberg.rs",
+    "by": "core: no_rows_are_put_in_a_version_that_bears_another_record servers_that_are_killed_by_chance a_commit_that_outlives_its_server of_commits_that_outlive_two_servers a_server_whose_table_was_set_back of_two_servers_on_copies a_commit_that_waits_in_the_database_when_its_server_is_killed",
+    "old": "            if let Some(not_ours) = log.and_then(|(log, _)| self.not_ours(log, rows)) {",
+    "new": "            if let Some(not_ours) = log.and_then(|(log, _)| self.not_ours(log, rows)).filter(|_| false) {"
+  },
+  {
+    "name": "a-logs-record-is-looked-at-before-the-first-try-alone",
+    "file": "src/iceberg.rs",
+    "by": "core: no_rows_are_put_in_a_version_that_bears_another_record servers_that_are_killed_by_chance a_commit_that_outlives_its_server of_commits_that_outlive_two_servers",
+    "old": "            if let Some(not_ours) = log.and_then(|(log, _)| self.not_ours(log, rows)) {",
+    "new": "            if let Some(not_ours) = log.and_then(|(log, _)| self.not_ours(log, rows)).filter(|_| conflicts == 0) {"
+  },
+  {
+    "name": "a-logs-record-is-looked-at-after-a-lost-turn-alone",
+    "file": "src/iceberg.rs",
+    "by": "core: no_rows_are_put_in_a_version_that_bears_another_record",
+    "old": "            if let Some(not_ours) = log.and_then(|(log, _)| self.not_ours(log, rows)) {",
+    "new": "            if let Some(not_ours) = log.and_then(|(log, _)| self.not_ours(log, rows)).filter(|_| conflicts > 0) {"
+  },
+  {
+    "name": "a-server-does-not-hold-the-table-to-the-record-it-read-its-log-by",
+    "file": "src/commit.rs",
+    "by": "core: a_commit_that_outlives_its_server of_commits_that_outlive_two_servers a_server_whose_table_was_set_back of_two_servers_on_copies a_commit_that_waits_in_the_database_when_its_server_is_killed",
+    "old": "            table.commits_log(&log.name)",
+    "new": "            table.logged(&log.name)"
+  },
+  {
+    "name": "the-record-a-start-finds-is-not-its-own",
+    "file": "src/iceberg.rs",
+    "by": "core: a_server_whose_logs_record_is_its_own_goes_on servers_that_are_killed_by_chance a_server_killed_with_a_commit_out",
+    "old": "        self.own = Some(Own { log: log.to_string(), left: said.clone(), looked_ms: now_ms() });",
+    "new": "        self.own = Some(Own { log: log.to_string(), left: None, looked_ms: now_ms() });"
+  },
+  {
+    "name": "the-record-of-a-commit-that-landed-is-not-the-servers-own",
+    "file": "src/iceberg.rs",
+    "by": "core: a_server_whose_logs_record_is_its_own_goes_on servers_that_are_killed_by_chance a_server_killed_with_a_commit_out servers_with_logs_of_their_own",
+    "old": [
+      "                self.leaves(log);",
+      "                self.known.set(begun);"
+    ],
+    "new": "                self.known.set(begun);"
+  },
+  {
+    "name": "the-record-of-a-commit-whose-answer-was-lost-is-not-the-servers-own",
+    "file": "src/iceberg.rs",
+    "by": "core: a_server_whose_logs_record_is_its_own_goes_on servers_that_are_killed_by_chance",
+    "old": [
+      "                self.leaves(log);",
+      "                return Ok(CommitOutcome {"
+    ],
+    "new": "                return Ok(CommitOutcome {"
+  },
+  {
+    "name": "the-record-of-a-commit-that-was-not-made-is-the-servers-own",
+    "file": "src/iceberg.rs",
+    "by": "core: a_server_whose_logs_record_is_its_own_goes_on servers_that_are_killed_by_chance",
+    "old": "            if let (true, Some((log, _))) = (landed.behind, log) {",
+    "new": [
+      "            self.leaves(log);",
+      "            if let (true, Some((log, _))) = (landed.behind, log) {"
+    ]
+  },
+  {
+    "name": "a-record-that-was-taken-out-is-taken-for-anothers",
+    "file": "src/iceberg.rs",
+    "by": "core: a_server_whose_logs_record_is_its_own_goes_on",
+    "old": "        let found = self.logged(log).filter(|found| Some(found) != own.left.as_ref())?;",
+    "new": "        let found = self.logged(log).or_else(|| own.left.is_some().then(String::new)).filter(|found| Some(found) != own.left.as_ref())?;"
+  },
+  {
+    "name": "what-the-tries-of-a-commit-stored-stays-where-the-server-stops",
+    "file": "src/iceberg.rs",
+    "by": "core: no_rows_are_put_in_a_version_that_bears_another_record",
+    "old": [
+      "                discard_attempts(&self.store, snapshot_id, conflicts, &tag).await;",
+      "                return Err(anyhow::Error::new(not_ours));"
+    ],
+    "new": "                return Err(anyhow::Error::new(not_ours));"
+  },
+  {
+    "name": "a-commit-that-fails-is-said-at-every-try",
+    "file": "src/iceberg.rs",
+    "by": "core: a_commit_that_fails_is_said_each_minute",
+    "old": "            Some((first, said)) if now.duration_since(*said) >= Self::SAID_EVERY => {",
+    "new": "            Some((first, said)) => {"
+  },
+  {
+    "name": "what-a-database-says-as-it-falls-over-is-a-no",
+    "file": "src/catalog.rs",
+    "by": "core: a_swap_that_was_never_sent_or_was_refused_was_not_made",
+    "old": "    severity == Some(Severity::Error) && state != \"40003\" && ![\"08\", \"57P\", \"58\", \"XX\"].iter().any(|class| state.starts_with(class))",
+    "new": "    let _ = severity;\n    state != \"40003\" && ![\"08\", \"57P\", \"58\", \"XX\"].iter().any(|class| state.starts_with(class))"
+  },
+  {
+    "name": "every-error-of-the-database-is-a-no",
+    "file": "src/catalog.rs",
+    "by": "core: a_swap_that_was_never_sent_or_was_refused_was_not_made",
+    "old": "    severity == Some(Severity::Error) && state != \"40003\" && ![\"08\", \"57P\", \"58\", \"XX\"].iter().any(|class| state.starts_with(class))",
+    "new": "    let _ = state;\n    severity == Some(Severity::Error)"
+  },
+  {
+    "name": "a-version-one-may-not-read-is-asked-for-by-the-count-of-tries",
+    "file": "src/iceberg.rs",
+    "by": "core: a_version_that_one_may_not_read_is_asked_for_a_minute_by_the_clock",
+    "old": [
+      "        let (mut again, mut refused) = (TriedAgain::default(), None);",
+      "        loop {",
+      "            match had(&self.store, latest, version, unanswered).await {",
+      "                Ok(Some(true)) => return Became::Made,",
+      "                Ok(Some(false)) => return Became::NotMade,",
+      "                Ok(None) => return Became::NotKnown,",
+      "                Err(err) => {",
+      "                    again.say(format_args!(\"the look for metadata version {version} in the logs of those since\"), &err);",
+      "                    let may_not = may_not_read(&err);",
+      "                    refused = may_not.then(|| refused.unwrap_or_else(tokio::time::Instant::now));",
+      "                    if refused.is_some_and(|since| since.elapsed() >= REFUSED_FOR) {"
+    ],
+    "new": [
+      "        let (mut again, mut refused) = (TriedAgain::default(), 0u32);",
+      "        loop {",
+      "            match had(&self.store, latest, version, unanswered).await {",
+      "                Ok(Some(true)) => return Became::Made,",
+      "                Ok(Some(false)) => return Became::NotMade,",
+      "                Ok(None) => return Became::NotKnown,",
+      "                Err(err) => {",
+      "                    again.say(format_args!(\"the look for metadata version {version} in the logs of those since\"), &err);",
+      "                    let may_not = may_not_read(&err);",
+      "                    refused += u32::from(may_not);",
+      "                    if TriedAgain::EVERY * refused > REFUSED_FOR {"
+    ]
+  },
+  {
+    "name": "the-minute-goes-on-where-the-store-fails-for-another-reason",
+    "file": "src/iceberg.rs",
+    "by": "core: a_version_that_one_may_not_read_is_asked_for_a_minute_by_the_clock",
+    "old": "                    refused = may_not.then(|| refused.unwrap_or_else(tokio::time::Instant::now));",
+    "new": "                    refused = refused.or_else(|| may_not.then(tokio::time::Instant::now));"
+  },
+  {
+    "name": "the-memory-for-a-merge-of-old-files-is-looked-at-and-then-taken",
+    "file": "src/merger.rs",
+    "by": "core: what_is_taken_at_once_is_never_more_than_is_let_through tables_that_plan_at_once_begin_as_many_merges_as_have_memory_together",
+    "old": "all.try_update(Relaxed, Relaxed, |all| fits(all, bytes, most).then_some(all + bytes)).ok()?;",
+    "new": "fits(all.load(Relaxed), bytes, most).then(|| all.fetch_add(bytes, Relaxed))?;"
+  },
+  {
+    "name": "the-memory-a-merge-of-old-files-was-let-have-is-not-given-back",
+    "file": "src/merger.rs",
+    "by": "core: the_memory_a_merge_was_let_have_is_given_back_however_it_ends",
+    "old": "self.all.fetch_sub(self.bytes, Relaxed);",
+    "new": "self.all.fetch_sub(0, Relaxed);"
+  },
+  {
+    "name": "a-merge-let-go-of-goes-on-writing-its-rows",
+    "file": "src/merge.rs",
+    "by": "core: a_merge_let_go_of_is_counted_until_the_thread_of_its_rows_has_ended",
+    "old": [
+      "                crate::stops::here(\"a part of a merge\", &named);",
+      "                goes_on()?;",
+      ""
+    ],
+    "new": [
+      "                crate::stops::here(\"a part of a merge\", &named);",
+      ""
+    ]
+  },
+  {
+    "name": "a-merge-let-go-of-goes-on-writing-its-index",
+    "file": "src/merge.rs",
+    "by": "core: a_merge_let_go_of_is_counted_until_the_thread_of_its_index_has_ended",
+    "old": "            false => goes_on().map_err(std::io::Error::other),",
+    "new": "            false => Ok(()),"
+  },
+  {
+    "name": "a-merge-let-go-of-waits-for-its-sources-indexes",
+    "file": "src/merge.rs",
+    "by": "core: a_merge_let_go_of_waits_for_no_step_of_an_index_that_does_not_come",
+    "old": "let bytes = waited(&of.runtime, &mut fetch.0)?.map_err(",
+    "new": "let bytes = of.runtime.block_on(&mut fetch.0).map_err("
+  },
+  {
+    "name": "a-merge-let-go-of-goes-on-fetching-its-rows",
+    "file": "src/merge.rs",
+    "by": "core: a_merge_let_go_of_is_counted_until_the_thread_of_its_rows_has_ended",
+    "old": [
+      "impl<T> Drop for Fetching<T> {",
+      "    fn drop(&mut self) {",
+      "        self.0.abort();",
+      ""
+    ],
+    "new": [
+      "impl<T> Drop for Fetching<T> {",
+      "    fn drop(&mut self) {",
+      ""
+    ]
+  },
+  {
+    "name": "a-fold-let-go-of-goes-on-putting-rows-by",
+    "file": "src/fold.rs",
+    "by": "core: a_fold_let_go_of_builds_nothing_and_has_its_room_until_its_thread_has_ended",
+    "old": [
+      "        crate::stops::here(\"a row group of a fold\", &path);",
+      "        goes_on()?;",
+      ""
+    ],
+    "new": [
+      "        crate::stops::here(\"a row group of a fold\", &path);",
+      ""
+    ]
+  },
+  {
+    "name": "a-fold-let-go-of-takes-the-rows-it-has-for-all-there-are",
+    "file": "src/fold.rs",
+    "by": "core: a_fold_let_go_of_while_it_waits_for_rows_builds_nothing_of_those_it_has",
+    "old": [
+      "    while let Some(batch) = batches.next() {",
+      "        goes_on()?;",
+      ""
+    ],
+    "new": [
+      "    while let Some(batch) = batches.next() {",
+      ""
+    ]
+  },
+  {
+    "name": "a-fold-let-go-of-makes-the-index-of-a-file-in-order",
+    "file": "src/fold.rs",
+    "by": "core: a_fold_let_go_of_at_a_file_goes_no_further_than_the_step_it_is_at",
+    "old": [
+      "        crate::stops::here(\"a file of a fold, in order\", &how.room.name());",
+      "        goes_on()?;",
+      ""
+    ],
+    "new": [
+      "        crate::stops::here(\"a file of a fold, in order\", &how.room.name());",
+      ""
+    ]
+  },
+  {
+    "name": "a-fold-let-go-of-makes-the-file-of-an-index",
+    "file": "src/fold.rs",
+    "by": "core: a_fold_let_go_of_at_a_file_goes_no_further_than_the_step_it_is_at",
+    "old": [
+      "        crate::stops::here(\"a file of a fold, indexed\", &how.room.name());",
+      "        goes_on()?;",
+      ""
+    ],
+    "new": [
+      "        crate::stops::here(\"a file of a fold, indexed\", &how.room.name());",
+      ""
+    ]
+  },
+  {
+    "name": "a-fold-that-has-failed-does-not-tell-its-thread-before-it-deletes",
+    "file": "src/fold.rs",
+    "by": "core: a_fold_whose_file_is_not_taken_makes_no_other",
+    "old": [
+      "        // Its thread may be at a file yet, or wait for rows.",
+      "        work.let_go();",
+      ""
+    ],
+    "new": [
+      "        // Its thread may be at a file yet, or wait for rows.",
+      ""
+    ]
+  },
+  {
+    "name": "the-threads-of-work-let-go-of-are-told-last",
+    "file": "src/work.rs",
+    "by": "core: work_let_go_of_tells_its_thread_first_and_gives_back_what_it_holds_last",
+    "old": [
+      "        let mut of = std::pin::pin!(self.clone().part(of));",
+      "        // Made after `of`, and so let go of before it: a thread that finds",
+      "        // the other end of what it waits for gone has been told by then.",
+      "        let _tells = Tells(self);",
+      ""
+    ],
+    "new": [
+      "        let _tells = Tells(self.clone());",
+      "        let mut of = std::pin::pin!(self.part(of));",
+      ""
+    ]
+  },
+  {
+    "name": "what-a-merge-was-let-have-is-given-back-with-its-threads-still-there",
+    "file": "src/work.rs",
+    "by": "core: a_merge_let_go_of_is_counted_until_the_thread_of_its_rows_has_ended a_merge_let_go_of_is_counted_until_the_thread_of_its_index_has_ended a_fold_let_go_of_builds_nothing_and_has_its_room_until_its_thread_has_ended a_merge_whose_file_outgrows_its_parts_is_made_again_in_larger_ones",
+    "old": "        let work = self.clone();",
+    "new": "        let work = Work { holds: Vec::new(), ..self.clone() };"
+  },
+  {
+    "name": "the-directories-of-a-merge-are-read-on-a-thread-that-holds-nothing",
+    "file": "src/merge.rs",
+    "by": "core: a_merge_let_go_of_is_counted_until_the_thread_of_its_directories_has_ended",
+    "old": "    let (mut opened, within) = work.on_a_thread(move || {",
+    "new": "    let (mut opened, within) = tokio::task::spawn_blocking(move || {"
+  },
+  {
+    "name": "a-merge-of-files-at-hand-is-made-on-a-thread-that-holds-nothing",
+    "file": "src/merge.rs",
+    "by": "core: a_merge_of_files_at_hand_let_go_of_is_counted_until_its_thread_has_ended",
+    "old": "    let built = Work::here().on_a_thread(move || {",
+    "new": "    let built = tokio::task::spawn_blocking(move || {"
+  },
+  {
+    "name": "upkeep-stops-at-an-old-version-without-a-manifest-list",
+    "file": "src/upkeep.rs",
+    "by": "core: upkeep_goes_on_past_a_version_whose_manifest_list_is_gone upkeep_goes_past_no_version_but_an_old_one_whose_list_is_not_there a_look_cut_short_as_it_goes_past upkeep_that_goes_past_versions_by_chance",
+    "old": "        if store.pointer.is_some() && held.lacks_its_list(store, &next).await? {",
+    "new": "        if false && held.lacks_its_list(store, &next).await? {"
+  },
+  {
+    "name": "upkeep-goes-past-a-version-without-a-list-where-there-is-no-catalog",
+    "file": "src/upkeep.rs",
+    "by": "core: upkeep_does_not_go_past_a_version_without_a_list_where_there_is_no_catalog",
+    "old": "        if store.pointer.is_some() && held.lacks_its_list(store, &next).await? {",
+    "new": "        if held.lacks_its_list(store, &next).await? {"
+  },
+  {
+    "name": "upkeep-goes-past-rows-that-may-be-in-the-table-twice",
+    "file": "src/upkeep.rs",
+    "by": "core: upkeep_does_not_go_past_rows upkeep_that_goes_past_versions_by_chance",
+    "old": "            if !next.exchanged {",
+    "new": "            if false {"
+  },
+  {
+    "name": "a-list-that-is-listed-is-taken-for-gone",
+    "file": "src/upkeep.rs",
+    "by": "core: upkeep_goes_past_no_version_but_an_old_one_whose_list_is_not_there",
+    "old": "version.manifest_list.as_ref().filter(|list| !self.others.contains_key(*list) && !self.live.contains(*list))",
+    "new": "version.manifest_list.as_ref()"
+  },
+  {
+    "name": "a-list-the-listing-leaves-out-is-taken-for-gone",
+    "file": "src/upkeep.rs",
+    "by": "core: upkeep_goes_past_no_version_but_an_old_one_whose_list_is_not_there",
+    "old": [
+      "            Ok(_) => Ok(false),",
+      "            Err(object_store::Error::NotFound { .. }) => Ok(true),",
+      "            Err(err) => Err(err.into()),"
+    ],
+    "new": [
+      "            Ok(_) => Ok(true),",
+      "            Err(object_store::Error::NotFound { .. }) => Ok(true),",
+      "            Err(err) => Err(err.into()),"
+    ]
+  },
+  {
+    "name": "a-list-the-store-does-not-give-out-is-taken-for-gone",
+    "file": "src/upkeep.rs",
+    "by": "core: upkeep_goes_past_no_version_but_an_old_one_whose_list_is_not_there",
+    "old": [
+      "            Ok(_) => Ok(false),",
+      "            Err(object_store::Error::NotFound { .. }) => Ok(true),",
+      "            Err(err) => Err(err.into()),"
+    ],
+    "new": [
+      "            Ok(_) => Ok(false),",
+      "            Err(_) => Ok(true),"
+    ]
+  },
+  {
+    "name": "what-was-named-goes-with-a-version-gone-past",
+    "file": "src/upkeep.rs",
+    "by": "core: upkeep_goes_on_past_a_version_whose_manifest_list_is_gone",
+    "old": "        if unlisted.is_empty() {",
+    "new": "        if true {"
+  },
+  {
+    "name": "the-version-before-goes-ahead-of-the-ones-gone-past",
+    "file": "src/upkeep.rs",
+    "by": "core: a_look_cut_short_as_it_goes_past",
+    "old": "        for old in unlisted.drain(..).rev() {",
+    "new": "        if !unlisted.is_empty() {\n            take_away(store, version, dry_run, held, line, report).await?;\n            report.versions_retired -= 1;\n        }\n        for old in unlisted.drain(..).rev() {"
+  },
+  {
+    "name": "the-first-of-those-gone-past-goes-first",
+    "file": "src/upkeep.rs",
+    "by": "core: a_look_cut_short_as_it_goes_past",
+    "old": "        for old in unlisted.drain(..).rev() {",
+    "new": "        for old in unlisted.drain(..) {"
+  },
+  {
+    "name": "a-version-another-keeper-takes-away-is-gone-past",
+    "file": "src/upkeep.rs",
+    "by": "core: upkeep_leaves_a_version_without_a_list_to_another_keeper",
+    "old": [
+      "        if store.pointer.is_some() && held.lacks_its_list(store, &next).await? {",
+      "            if retired_meanwhile(store, next.version).await? {"
+    ],
+    "new": [
+      "        if store.pointer.is_some() && held.lacks_its_list(store, &next).await? {",
+      "            if false {"
+    ]
+  },
+  {
+    "name": "a-version-gone-past-is-not-counted",
+    "file": "src/upkeep.rs",
+    "by": "core: upkeep_goes_on_past_a_version_whose_manifest_list_is_gone upkeep_that_goes_past_versions_by_chance",
+    "old": "            report.versions_without_a_list += 1;",
+    "new": "            report.versions_without_a_list += 0;"
+  },
+  {
+    "name": "a-servers-look-does-not-count-the-versions-gone-past",
+    "file": "src/upkeep.rs",
+    "by": "core: upkeep_goes_on_past_a_version_whose_manifest_list_is_gone",
+    "old": "    metrics.upkeep_versions_without_a_list.fetch_add(report.versions_without_a_list, Relaxed);",
+    "new": "    metrics.upkeep_versions_without_a_list.fetch_add(0, Relaxed);"
+  },
+  {
+    "name": "a-drop-is-not-gone-past",
+    "file": "src/iceberg.rs",
+    "by": "core: upkeep_goes_on_past_a_version_whose_manifest_list_is_gone upkeep_that_goes_past_versions_by_chance",
+    "old": "Some(\"replace\" | \"delete\"));",
+    "new": "Some(\"replace\"));"
+  },
+  {
+    "name": "merges-put-in-together-are-refused-together",
+    "file": "src/merger.rs",
+    "by": "core: of_merges_put_in_together_one_that_has_lost_a_commit_is_refused_alone",
+    "old": ".filter(|taken| made.iter().any(|made| made.tried.lost(taken))) else {",
+    "new": ".filter(|_| false) else {"
+  },
+  {
+    "name": "merges-put-in-together-are-tried-once-more-and-no-oftener",
+    "file": "src/merger.rs",
+    "by": "core: a_batch_of_which_each_try_loses_one_more_is_tried_once_for_each_at_the_most",
+    "old": [
+      "        made = left;",
+      "        failed(lost, err);",
+      ""
+    ],
+    "new": [
+      "        failed(lost, err);",
+      "        return table.replace(&replaced, &added).await.ok().map(|outcome| (outcome, left));",
+      ""
+    ]
+  },
+  {
+    "name": "merges-of-which-it-is-not-known-whether-they-were-put-in-are-tried-again",
+    "file": "src/merger.rs",
+    "by": "core: merges_and_a_fold_put_in_together_are_settled_when_their_answer_is_lost_for_a_hundred_versions",
+    "old": [
+      "            failed(made, err);",
+      "            break;",
+      ""
+    ],
+    "new": [
+      "            if err.is::<crate::iceberg::NotKnown>() {",
+      "                continue;",
+      "            }",
+      "            failed(made, err);",
+      "            break;",
+      ""
+    ]
+  },
+  {
+    "name": "a-merge-that-has-lost-a-commit-goes-on-to-its-end",
+    "file": "src/merger.rs",
+    "by": "core: a_merge_a_commit_of_which_has_gone_is_ended_at_the_next_look a_fold_a_commit_of_which_has_gone_is_ended_at_the_next_look",
+    "old": "Ok(_) = gone.wait_for(|gone| commits.iter().any(|commit| gone.contains(commit)))",
+    "new": "Ok(_) = gone.wait_for(|_| false)"
+  },
+  {
+    "name": "a-merge-is-ended-for-a-commit-that-another-has-lost",
+    "file": "src/merger.rs",
+    "by": "core: a_merge_under_way_is_ended_for_a_commit_of_its_own_and_for_nothing_else",
+    "old": "Ok(_) = gone.wait_for(|gone| commits.iter().any(|commit| gone.contains(commit)))",
+    "new": "Ok(_) = gone.wait_for(|gone| !gone.is_empty())"
+  },
+  {
+    "name": "a-plan-does-not-look-at-the-merges-under-way",
+    "file": "src/merger.rs",
+    "by": "core: a_merge_under_way_is_ended_for_a_commit_of_its_own_and_for_nothing_else",
+    "old": [
+      "        self.look_at_those_under_way(table);",
+      "        // What the table no longer names waits for nothing.",
+      ""
+    ],
+    "new": [
+      "        // What the table no longer names waits for nothing.",
+      ""
+    ]
+  },
+  {
+    "name": "a-compactor-that-keeps-its-table-no-longer-does-not-look-at-its-merges",
+    "file": "src/merger.rs",
+    "by": "core: a_compactor_ends_a_merge_whose_commit_another_writer_took",
+    "old": [
+      "        self.look_at_those_under_way(table);",
+      "    }",
+      ""
+    ],
+    "new": [
+      "    }",
+      ""
+    ]
+  },
+  {
+    "name": "a-merge-ended-for-a-lost-commit-is-over-with-its-threads-still-there",
+    "file": "src/merger.rs",
+    "by": "core: a_merge_ended_for_a_lost_commit_is_under_way_until_its_threads_have_ended",
+    "old": [
+      "                ended.recv().await;",
+      ""
+    ],
+    "new": [
+      "                ended.close();",
+      ""
+    ]
+  },
+  {
+    "name": "a-merge-ended-for-a-lost-commit-is-one-that-failed",
+    "file": "src/merger.rs",
+    "by": "core: a_merge_a_commit_of_which_has_gone_is_ended_at_the_next_look",
+    "old": "Err(err) if err.is::<Overtaken>() => {",
+    "new": "Err(err) if err.is::<Overtaken>() && self.stops => {"
+  },
+  {
+    "name": "what-work-held-first-is-given-back-before-the-rest",
+    "file": "src/work.rs",
+    "by": "core: work_let_go_of_tells_its_thread_first_and_gives_back_what_it_holds_last a_fold_ended_for_a_lost_commit_is_under_way_until_its_room_is_given_back",
+    "old": "self.holds.insert(0, Arc::new(held));",
+    "new": "self.holds.push(Arc::new(held));"
+  },
+  {
+    "name": "a-version-older-than-one-looked-at-ends-the-merges-under-way",
+    "file": "src/merger.rs",
+    "by": "core: a_merge_under_way_goes_on_when_the_table_is_read_at_a_version_from_before_its_commits",
+    "old": "if table.version() < self.looked_at {",
+    "new": "if table.version() < self.looked_at && self.stops {"
+  },
+  {
+    "name": "a-version-that-nothing-was-under-way-at-is-not-one-looked-at",
+    "file": "src/merger.rs",
+    "by": "core: a_merge_under_way_goes_on_when_the_table_is_read_at_a_version_from_before_its_commits",
+    "old": [
+      "        self.looked_at = table.version();",
+      "        if self.busy.is_empty() {",
+      "            return;",
+      "        }",
+      ""
+    ],
+    "new": [
+      "        if self.busy.is_empty() {",
+      "            return;",
+      "        }",
+      "        self.looked_at = table.version();",
+      ""
+    ]
+  },
+  {
+    "name": "a-merge-under-way-is-ended-by-every-look",
+    "file": "src/merger.rs",
+    "by": "core: a_merge_under_way_is_ended_for_a_commit_of_its_own_and_for_nothing_else",
+    "old": "gone.remove(&manifest.path);",
+    "new": "let _ = manifest;"
+  },
+  {
+    "name": "a-statement-waits-for-a-lock-without-end",
+    "file": "src/catalog.rs",
+    "by": "core: whatever_is_asked_waits_for_a_lock_no_longer_than_it_may a_commit_that_waits_for_a_lock_is_ended_there a_commit_that_was_ended_in_the_database a_statement_waits_for_a_lock_for_as_long_as_is_said",
+    "old": "    match lock_wait.is_zero() {\n        true => sql.to_string(),",
+    "new": "    match lock_wait.is_zero() || !sql.is_empty() {\n        true => sql.to_string(),"
+  },
+  {
+    "name": "no-bound-on-a-lock-is-the-least-one",
+    "file": "src/catalog.rs",
+    "by": "core: of_two_tries_that_wait_in_the_database a_swap_that_waits_in_the_database a_commit_that_waits_in_the_database_when_its_server_is_killed a_statement_waits_for_a_lock_for_as_long_as_is_said",
+    "old": "    match lock_wait.is_zero() {\n        true => sql.to_string(),",
+    "new": "    match lock_wait.is_zero() && sql.is_empty() {\n        true => sql.to_string(),"
+  },
+  {
+    "name": "the-wait-for-a-lock-is-the-sessions",
+    "file": "src/catalog.rs",
+    "by": "core: whatever_is_asked_waits_for_a_lock_no_longer_than_it_may",
+    "old": "set_config('lock_timeout', '{}ms', true), set",
+    "new": "set_config('lock_timeout', '{}ms', false), set"
+  },
+  {
+    "name": "a-lock-waited-out-is-not-the-catalog-away",
+    "file": "src/catalog.rs",
+    "by": "core: whatever_is_asked_waits_for_a_lock_no_longer_than_it_may",
+    "old": "    waited_out(err) || err.chain().any(|cause| cause.is::<Away>()",
+    "new": "    err.chain().any(|cause| cause.is::<Away>()"
+  },
+  {
+    "name": "a-reader-is-not-told-of-a-lock-as-of-a-catalog-away",
+    "file": "src/catalog.rs",
+    "by": "reader: a_reader_answers_while_the_catalog_is_locked",
+    "old": "    waited_out(err) || err.chain().any(|cause| cause.is::<Away>() || cause",
+    "new": "    err.chain().any(|cause| cause.is::<Away>() || cause"
+  },
+  {
+    "name": "a-lock-waited-out-is-not-counted",
+    "file": "src/catalog.rs",
+    "by": "core: whatever_is_asked_waits_for_a_lock_no_longer_than_it_may a_commit_that_waits_for_a_lock_is_ended_there",
+    "old": "WAITED_OUT.fetch_add(1, Ordering::Relaxed);",
+    "new": "WAITED_OUT.fetch_add(0, Ordering::Relaxed);"
+  },
+  {
+    "name": "a-server-that-starts-does-not-wait-for-a-lock",
+    "file": "src/commit.rs",
+    "by": "core: a_server_that_starts_while_the_catalog_is_locked_waits_for_it",
+    "old": "Table::open_or_create_once_let(store.clone()",
+    "new": "Table::open_or_create_and(store.clone()"
+  },
+  {
+    "name": "a-table-of-several-waits-for-a-lock-without-end",
+    "file": "src/commit.rs",
+    "by": "core: a_server_of_several_tables_goes_on_while_the_catalog_takes_no_new_one",
+    "old": "true => rt.block_on(Table::open_or_create_and(store.clone()",
+    "new": "true => rt.block_on(Table::open_or_create_once_let(store.clone()"
+  },
+  {
+    "name": "a-compactor-that-starts-does-not-wait-for-a-lock",
+    "file": "src/compact.rs",
+    "by": "core: a_compactor_that_starts_while_the_catalog_is_locked_waits_for_it",
+    "old": "Err(err) if crate::catalog::waited_out(&err) || err.is::<SetBack>() => unopened.say(",
+    "new": "Err(err) if !crate::catalog::away(&err) || err.is::<SetBack>() => unopened.say("
+  },
+  {
+    "name": "a-catalog-that-is-locked-is-made-anew",
+    "file": "src/catalog.rs",
+    "by": "core: whatever_is_asked_waits_for_a_lock_no_longer_than_it_may",
+    "old": "                if missing.is::<Away>() || waited_out(&missing) {",
+    "new": "                if missing.is::<Away>() {"
+  },
+  {
+    "name": "a-compactor-that-waited-for-a-lock-asks-twice",
+    "file": "src/catalog.rs",
+    "by": "core: whatever_is_asked_waits_for_a_lock_no_longer_than_it_may",
+    "old": "                if first.as_ref().is_err_and(waited_out) {",
+    "new": "                if first.as_ref().is_err_and(|err| err.is::<Away>()) {"
+  },
+  {
+    "name": "an-answer-is-awaited-no-longer-than-a-lock",
+    "file": "src/catalog.rs",
+    "by": "core: a_statement_waits_for_a_lock_for_as_long_as_is_said",
+    "old": "    ANSWER_WITHIN.max(lock_wait.saturating_add(ANSWER_WITHIN / 2))",
+    "new": "    ANSWER_WITHIN.max(lock_wait)"
+  },
+  {
+    "name": "a-change-is-counted-with-the-statement-before-it",
+    "file": "src/catalog.rs",
+    "by": "core: a_swap_lands_only_on_what_was_expected whatever_is_asked_waits_for_a_lock_no_longer_than_it_may",
+    "old": "SimpleQueryMessage::CommandComplete(rows) => changed = rows,",
+    "new": "SimpleQueryMessage::CommandComplete(rows) => changed += rows,"
+  },
+  {
+    "name": "a-row-of-the-statement-before-is-an-answer",
+    "file": "src/catalog.rs",
+    "by": "core: whatever_is_asked_waits_for_a_lock_no_longer_than_it_may",
+    "old": "SimpleQueryMessage::RowDescription(_) => rows.clear(),",
+    "new": "SimpleQueryMessage::RowDescription(_) => {}"
+  },
+  {
+    "name": "a-quote-in-a-name-ends-it",
+    "file": "src/catalog.rs",
+    "by": "core: a_value_is_written_into_a_statement_as_the_database_reads_it",
+    "old": "    let doubled = said.replace('\\'', \"''\");",
+    "new": "    let doubled = said.to_string();"
+  },
+  {
+    "name": "a-backslash-in-a-name-is-left-to-the-database",
+    "file": "src/catalog.rs",
+    "by": "core: a_value_is_written_into_a_statement_as_the_database_reads_it",
+    "old": "    Ok(match said.contains('\\\\') {",
+    "new": "    Ok(match said.is_empty() {"
+  },
+  {
+    "name": "a-statement-is-not-ended-as-a-whole",
+    "file": "src/catalog.rs",
+    "by": "core: a_statement_that_waits_for_one_lock_after_another_ends_before",
+    "old": "lock_wait.as_millis().max(1), ends_within(lock_wait).as_millis()),",
+    "new": "lock_wait.as_millis().max(1), 0),"
+  },
+  {
+    "name": "a-statement-ended-as-a-whole-is-not-the-catalog-away",
+    "file": "src/catalog.rs",
+    "by": "core: a_statement_that_waits_for_one_lock_after_another_ends_before",
+    "old": "[&SqlState::LOCK_NOT_AVAILABLE, &SqlState::QUERY_CANCELED].contains(code)",
+    "new": "[&SqlState::LOCK_NOT_AVAILABLE].contains(code)"
+  },
+  {
+    "name": "a-swap-that-cannot-be-written-is-in-doubt",
+    "file": "src/catalog.rs",
+    "by": "core: whatever_is_asked_waits_for_a_lock_no_longer_than_it_may",
+    "old": "written(sql, values).context(NotSent)?",
+    "new": "written(sql, values)?"
+  },
+  {
+    "name": "the-start-after-an-older-record-is-not-said-to-leave-rows-out",
+    "file": "src/iceberg.rs",
+    "by": "core: whose_record_it_is_is_told_by_its_time_and_by_whose_clock",
+    "old": "goes on from this version, and what was committed after it stays out of the table. Then kill the servers and compactors that use that database, do not stop them (one that is told to stop may commit first), and keep them from being started again: see",
+    "new": "goes by the record that is there then: see"
+  },
+  {
+    "name": "a-record-set-back-to-is-a-killed-servers",
+    "file": "src/iceberg.rs",
+    "by": "core: whose_record_it_is_is_told_by_its_time_and_by_whose_clock",
+    "old": "Some(found) if left.is_some_and(|left| found < left) => Whose::Older,",
+    "new": "Some(found) if left.is_some_and(|left| found < left) => Whose::Killeds,"
+  },
+  {
+    "name": "a-record-of-one-that-runs-beside-is-a-killed-servers",
+    "file": "src/iceberg.rs",
+    "by": "core: whose_record_it_is_is_told_by_its_time_and_by_whose_clock of_two_servers_on_copies_of_one_log_the_second_to_commit_stops",
+    "old": "Some(found) if found > self.own.looked_ms => Whose::Anothers,",
+    "new": "Some(found) if found > self.own.looked_ms => Whose::Killeds,"
+  },
+  {
+    "name": "a-killed-servers-record-is-of-one-that-runs-beside",
+    "file": "src/iceberg.rs",
+    "by": "core: whose_record_it_is_is_told_by_its_time_and_by_whose_clock a_commit_that_outlives_its_server_leaves_its_rows_in_the_table_once no_rows_are_put_in_a_version_that_bears_another_record_of_their_log",
+    "old": "            _ => Whose::Killeds,\n        }",
+    "new": "            _ => Whose::Anothers,\n        }"
+  },
+  {
+    "name": "a-records-time-is-read-without-the-clocks",
+    "file": "src/iceberg.rs",
+    "by": "core: whose_record_it_is_is_told_by_its_time_and_by_whose_clock",
+    "old": ". By the clocks of the machines that wrote them {whose}. The",
+    "new": ". Now {whose}. The"
+  },
+  {
+    "name": "a-server-told-to-go-on-past-anothers-record-stops",
+    "file": "src/commit.rs",
+    "by": "core: a_server_told_to_go_on_past_a_commit_that_outlived_another two_servers_under_one_logs_name_go_on",
+    "old": "            if !log.stop_at_another {",
+    "new": "            if false {"
+  },
+  {
+    "name": "a-server-goes-on-past-anothers-record-unasked",
+    "file": "src/server.rs",
+    "by": "core: a_commit_that_outlives_its_server_leaves_its_rows_in_the_table_once of_two_servers_on_copies",
+    "old": "    let log = log.zip(args.wal()).map(|(name, dir)| Log { name, dir: dir.to_path_buf(), stop_at_another: args.wal_stop_at_another_record });",
+    "new": "    let log = log.zip(args.wal()).map(|(name, dir)| Log { name, dir: dir.to_path_buf(), stop_at_another: false });"
+  },
+  {
+    "name": "a-commit-past-anothers-record-is-not-counted",
+    "file": "src/iceberg.rs",
+    "by": "core: a_server_told_to_go_on_past_a_commit_that_outlived_another",
+    "old": "        PAST_ANOTHER_RECORD.fetch_add(1, Relaxed);",
+    "new": "        PAST_ANOTHER_RECORD.fetch_add(0, Relaxed);"
+  },
+  {
+    "name": "a-record-gone-past-is-met-at-every-commit-after",
+    "file": "src/iceberg.rs",
+    "by": "core: a_record_gone_past_is_met_once",
+    "old": "        self.own.as_mut()?.left = Some(not_ours.found);\n        None",
+    "new": "        None"
+  },
+  {
+    "name": "a-record-gone-past-is-said-each-time",
+    "file": "src/iceberg.rs",
+    "by": "core: what_is_gone_past_is_said_at_once_and_then_each_minute",
+    "old": "        if self.said.is_some_and(|said| now.duration_since(said) < TriedAgain::SAID_EVERY) {",
+    "new": "        if self.said.is_some_and(|said| now < said) {"
+  },
+  {
+    "name": "a-record-gone-past-is-said-once",
+    "file": "src/iceberg.rs",
+    "by": "core: what_is_gone_past_is_said_at_once_and_then_each_minute",
+    "old": "        if self.said.is_some_and(|said| now.duration_since(said) < TriedAgain::SAID_EVERY) {",
+    "new": "        if self.said.is_some() {"
+  },
+  {
+    "name": "rows-gone-on-with-are-said-to-be-left-out",
+    "file": "src/iceberg.rs",
+    "by": "core: a_server_told_to_go_on_past_a_commit_that_outlived_another",
+    "old": "own: own.clone(), rows, goes_on: self.goes_past.is_some() };",
+    "new": "own: own.clone(), rows, goes_on: false };"
+  },
+  {
+    "name": "a-server-that-stops-ends-at-once",
+    "file": "src/commit.rs",
+    "by": "core: a_server_that_stops_waits_for_its_other_tables a_server_that_stops_sends_nothing_more",
+    "old": "                        cfg.sends.stop().await;\n",
+    "new": ""
+  },
+  {
+    "name": "a-server-without-a-log-waits-as-it-stops",
+    "file": "src/commit.rs",
+    "by": "core: a_server_without_a_log_that_stops_waits_for_none_of_its_tables",
+    "old": "                        if cfg.log.is_some() {",
+    "new": "                        if true {"
+  },
+  {
+    "name": "a-server-that-stops-waits-for-ever",
+    "file": "src/commit.rs",
+    "by": "core: a_stop_waits_for_what_is_out_and_no_longer_than_it_says",
+    "old": "match tokio::time::timeout(STOP_WAITS, out",
+    "new": "match tokio::time::timeout(STOP_WAITS * 3600, out"
+  },
+  {
+    "name": "a-server-that-stops-goes-on-sending",
+    "file": "src/commit.rs",
+    "by": "core: a_stop_waits_for_what_is_out_and_no_longer_than_it_says a_server_that_stops_sends_nothing_more",
+    "old": "        if self.stopped.load(SeqCst) {",
+    "new": "        if false {"
+  },
+  {
+    "name": "a-table-sends-without-its-server",
+    "file": "src/commit.rs",
+    "by": "core: a_server_that_stops_waits_for_its_other_tables a_server_that_stops_sends_nothing_more",
+    "old": "            table.sends_by(cfg.sends.clone());\n",
+    "new": ""
+  },
+  {
+    "name": "each-table-of-a-server-sends-for-itself",
+    "file": "src/engine.rs",
+    "by": "core: a_server_that_stops_waits_for_its_other_tables a_server_that_stops_sends_nothing_more",
+    "old": "sends: shared.map_or_else(Default::default, |shared| shared.sends.clone()),",
+    "new": "sends: Default::default(),"
+  },
+  {
+    "name": "a-version-put-in-the-tables-directory-is-sent-whether-its-server-stops-or-not",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_kept_by_its_own_directory_sends_nothing_for_a_server_that_stops",
+    "old": "        let _sent = sent().await;\n        let put = match held {",
+    "new": "        let put = match held {"
+  },
+  {
+    "name": "a-swap-is-sent-whether-its-server-stops-or-not",
+    "file": "src/iceberg.rs",
+    "by": "core: a_server_that_stops_waits_for_its_other_tables a_server_that_stops_sends_nothing_more",
+    "old": "    let _sent = sent().await;\n    let swapped",
+    "new": "    let swapped"
+  },
+  {
+    "name": "a-server-whose-commit-failed-ends-by-a-signal",
+    "file": "src/commit.rs",
+    "by": "core: a_server_whose_commit_failed_exits_with_a_status_and_by_no_signal",
+    "old": "    unsafe { libc::_exit(1) }",
+    "new": "    std::process::abort()"
+  },
+  {
+    "name": "a-server-whose-commit-failed-does-what-is-done-at-an-exit",
+    "file": "src/commit.rs",
+    "by": "core: a_server_whose_commit_failed_exits_with_a_status_and_by_no_signal",
+    "old": "    unsafe { libc::_exit(1) }",
+    "new": "    std::process::exit(1)"
+  },
+  {
+    "name": "a-connection-that-answers-others-is-let-go-of",
+    "file": "src/catalog.rs",
+    "by": "core: a_connection_that_answers_others_is_kept_where_one_waited_in_vain",
+    "old": ".expect(\"the last answer\").is_none_or(|heard| heard < sent) {",
+    "new": ".expect(\"the last answer\").is_none_or(|heard| heard < sent || heard >= sent) {"
+  },
+  {
+    "name": "a-change-whose-answer-was-lost-is-sent-again-aside",
+    "file": "src/catalog.rs",
+    "by": "core: a_commit_is_known_again_whose_answer_was_lost_with_the_connection_to_the_catalog",
+    "old": "                Err(locked) if ended_for(&locked) == Some(&SqlState::LOCK_NOT_AVAILABLE) => self",
+    "new": "                Err(locked) => self"
+  },
+  {
+    "name": "a-connection-that-answered-nobody-is-kept",
+    "file": "src/catalog.rs",
+    "by": "core: of_two_tries_that_wait_in_the_database_the_first_is_made_and_the_second_is_not",
+    "old": "                *slot = None;\n",
+    "new": ""
+  },
+  {
+    "name": "a-change-waits-for-its-lock-where-all-ask",
+    "file": "src/catalog.rs",
+    "by": "core: while_five_tables_are_locked_a_sixth_goes_on_and_the_connections_are_few",
+    "old": "        let answer = if self.lock_wait <= SHARED_LOCK_WAIT {",
+    "new": "        let answer = if true {"
+  },
+  {
+    "name": "as-many-connections-as-changes-that-wait",
+    "file": "src/catalog.rs",
+    "by": "core: while_five_tables_are_locked_a_sixth_goes_on_and_the_connections_are_few",
+    "old": "lock_wait }, silent: Default::default(), aside: Arc::new(Semaphore::new(ASIDE)),",
+    "new": "lock_wait }, silent: Default::default(), aside: Arc::new(Semaphore::new(ASIDE + 9)),"
+  },
+  {
+    "name": "a-place-is-free-before-its-connection-has-ended",
+    "file": "src/catalog.rs",
+    "by": "core: while_five_tables_are_locked_a_sixth_goes_on_and_the_connections_are_few",
+    "old": "        tokio::spawn(async move {\n            let _place = place;\n            if",
+    "new": "        drop(place);\n        tokio::spawn(async move {\n            if"
+  },
+  {
+    "name": "a-change-that-finds-no-other-connection-gives-up",
+    "file": "src/catalog.rs",
+    "by": "core: where_no_other_connection_is_to_be_had_a_change_waits_on_the_one_there_is",
+    "old": "            _ => self.ask(sql, left).await,\n",
+    "new": "            _ => return None,\n"
+  },
+  {
+    "name": "a-place-is-lost-to-a-database-that-says-nothing",
+    "file": "src/catalog.rs",
+    "by": "core: where_no_other_connection_is_to_be_had_a_change_waits_on_the_one_there_is",
+    "old": "tokio::time::timeout(CONNECT_WITHIN, connect(&url, Some(place)))",
+    "new": "tokio::time::timeout(CONNECT_WITHIN * 3600, connect(&url, Some(place)))"
+  },
+  {
+    "name": "what-was-said-of-a-merge-that-has-ended-ends-the-next",
+    "file": "src/merger.rs",
+    "by": "core: a_merge_is_not_ended_for_what_was_said_of_the_one_before_it",
+    "old": "said.retain(|path| busy.contains(path));",
+    "new": "let _ = (&said, busy);"
+  },
+  {
+    "name": "a-claim-takes-what-became-anothers-while-it-ran",
+    "file": "src/catalog.rs",
+    "by": "core: a_claim_of_which_a_commit_becomes_anothers_meanwhile_is_taken_back_whole",
+    "old": "SET holder = CASE WHEN {free} THEN EXCLUDED.holder END, start_number",
+    "new": "SET holder = EXCLUDED.holder, start_number"
+  },
+  {
+    "name": "a-claim-is-of-those-commits-of-a-task-that-are-free",
+    "file": "src/catalog.rs",
+    "by": "core: a_task_is_claimed_whole_or_not_at_all",
+    "old": "k.manifest = ANY($6::text[]) AND NOT ({free}))",
+    "new": "k.manifest = task.manifest AND NOT ({free}))"
+  },
+  {
+    "name": "a-claim-in-memory-is-had-where-one-commit-is-free",
+    "file": "src/catalog.rs",
+    "by": "core: a_task_is_claimed_whole_or_not_at_all",
+    "old": "if commits.keys().any(|manifest|",
+    "new": "if commits.keys().all(|manifest|"
+  },
+  {
+    "name": "a-claim-has-no-time-of-the-catalogs-in-it",
+    "file": "src/catalog.rs",
+    "by": "core: a_claim_stands_until_a_time_of_the_catalogs_own_clock",
+    "old": "task.row_count::bigint, (SELECT {DB_NOW_MS}) + $9::bigint",
+    "new": "task.row_count::bigint, $9::bigint"
+  },
+  {
+    "name": "a-claim-is-until-a-time-of-another-clock",
+    "file": "src/catalog.rs",
+    "by": "core: a_claim_stands_until_a_time_of_the_catalogs_own_clock",
+    "old": "task.row_count::bigint, (SELECT {DB_NOW_MS}) + $9::bigint",
+    "new": "task.row_count::bigint, (SELECT (extract(epoch FROM pg_catalog.clock_timestamp()) * 1000)::bigint) + $9::bigint"
+  },
+  {
+    "name": "a-claim-that-has-run-out-is-anybodys",
+    "file": "src/catalog.rs",
+    "by": "core: a_claim_stands_until_a_time_of_the_catalogs_own_clock",
+    "old": "(k.until_ms <= {DB_NOW_MS} AND k.start_number || ' ' || k.until_ms || ' ' || k.manifest = ANY($8::text[]))",
+    "new": "(k.until_ms <= {DB_NOW_MS} AND $8::text[] IS NOT NULL)"
+  },
+  {
+    "name": "a-claim-that-stands-is-had-by-who-says-it-ran-out",
+    "file": "src/catalog.rs",
+    "by": "core: a_claim_stands_until_a_time_of_the_catalogs_own_clock",
+    "old": "(k.until_ms <= {DB_NOW_MS} AND k.start_number || ' '",
+    "new": "(k.start_number || ' '"
+  },
+  {
+    "name": "two-starts-under-one-name-claim-as-one",
+    "file": "src/catalog.rs",
+    "by": "core: two_starts_under_one_name_do_not_share_their_claims",
+    "old": "(k.holder = $4 AND k.start_number = $5) OR",
+    "new": "(k.holder = $4 AND $5::bigint > 0) OR"
+  },
+  {
+    "name": "two-starts-under-one-name-have-one-number",
+    "file": "src/catalog.rs",
+    "by": "core: two_starts_under_one_name_do_not_share_their_claims",
+    "old": "start: uuid::Uuid::now_v7().as_u128() as i64 & i64::MAX }",
+    "new": "start: 1 }"
+  },
+  {
+    "name": "a-claim-is-let-go-of-by-anybody",
+    "file": "src/catalog.rs",
+    "by": "core: a_claim_is_let_go_of_by_its_holder_and_by_nobody_else",
+    "old": "AND holder = $4 AND start_number = $5\";",
+    "new": "AND (holder = $4 AND start_number = $5 OR TRUE)\";"
+  },
+  {
+    "name": "a-claim-is-let-go-of-by-another-start-of-its-name",
+    "file": "src/catalog.rs",
+    "by": "core: two_starts_under_one_name_do_not_share_their_claims",
+    "old": "AND holder = $4 AND start_number = $5\";",
+    "new": "AND holder = $4 AND $5::bigint > 0\";"
+  },
+  {
+    "name": "an-ask-that-is-renewed-forgets-the-least-bound",
+    "file": "src/catalog.rs",
+    "by": "core: an_ask_is_its_keepers_and_keeps_the_least_bound_that_anybody_said",
+    "old": "least_said(\"EXCLUDED.most_bytes\")",
+    "new": "\"EXCLUDED.most_bytes\""
+  },
+  {
+    "name": "a-bound-of-nought-is-the-least-of-all",
+    "file": "src/catalog.rs",
+    "by": "core: an_ask_is_its_keepers_and_keeps_the_least_bound_that_anybody_said",
+    "old": "NULLIF({said}, 0)), 0)",
+    "new": "{said}), 0)"
+  },
+  {
+    "name": "an-ask-is-taken-away-by-anybody",
+    "file": "src/catalog.rs",
+    "by": "core: an_ask_is_its_keepers_and_keeps_the_least_bound_that_anybody_said",
+    "old": "AND table_name = $3 AND keeper = $4\"",
+    "new": "AND table_name = $3 AND (keeper = $4 OR TRUE)\""
+  },
+  {
+    "name": "whether-there-are-asks-and-claims-is-asked-each-time",
+    "file": "src/catalog.rs",
+    "by": "core: all_asks_and_claims_are_read_by_one_question",
+    "old": "        if self.said.load(Ordering::Relaxed) != UNKNOWN {",
+    "new": "        if self.said.load(Ordering::Relaxed) == READY {"
+  },
+  {
+    "name": "what-has-run-out-is-told-by-the-readers-clock",
+    "file": "src/catalog.rs",
+    "by": "core: a_claim_stands_until_a_time_of_the_catalogs_own_clock",
+    "old": "= (row.number(5)?, row.number(6)?, row.number(9)?);",
+    "new": "= (row.number(5)?, row.number(5)? - now_ms(), row.number(9)?);"
+  },
+  {
+    "name": "what-is-asked-and-claimed-of-a-forgotten-table-stays",
+    "file": "src/catalog.rs",
+    "by": "core: what_is_asked_and_claimed_of_a_table_goes_with_it",
+    "old": "let mut gone = match self.said_there(&client).await? {",
+    "new": "let mut gone = match self.said_there(&client).await? && row.is_empty() {"
+  },
+  {
+    "name": "whoever-keeps-a-table-makes-those-of-asks-and-claims",
+    "file": "src/catalog.rs",
+    "by": "core: an_ordinary_start_commit_look_and_end_send_the_catalog_no_more_than_they_did",
+    "old": [
+      "                let client = self.client(url, client, *lock_wait).await?;",
+      "                client",
+      "                    .execute(",
+      "                        &format!(",
+      "                            \"INSERT INTO siglake_keepers AS k (catalog_name, table_namespace, table_name, writer, until_ms) VALUES ($1, $2, $3, $4, {DB_NOW_MS} + $5) \\",
+      ""
+    ],
+    "new": [
+      "                let client = self.client(url, client, *lock_wait).await?;",
+      "                self.said_ready(&client).await?;",
+      "                client",
+      "                    .execute(",
+      "                        &format!(",
+      "                            \"INSERT INTO siglake_keepers AS k (catalog_name, table_namespace, table_name, writer, until_ms) VALUES ($1, $2, $3, $4, {DB_NOW_MS} + $5) \\",
+      ""
+    ]
+  },
+  {
+    "name": "who-may-not-make-the-tables-is-not-told-what-to-grant",
+    "file": "src/catalog.rs",
+    "by": "core: a_user_who_may_not_is_told_what_to_grant_and_all_else_goes_on",
+    "old": "let may_not = code_of(&err) == Some(&SqlState::INSUFFICIENT_PRIVILEGE);",
+    "new": "let may_not = code_of(&err) == Some(&SqlState::NOT_NULL_VIOLATION);"
+  },
+  {
+    "name": "a-user-without-a-right-to-claims-forgets-no-table",
+    "file": "src/catalog.rs",
+    "by": "core: a_user_who_may_not_is_told_what_to_grant_and_all_else_goes_on",
+    "old": "[&SqlState::INSUFFICIENT_PRIVILEGE, &SqlState::UNDEFINED_TABLE].contains(&code)",
+    "new": "[&SqlState::UNDEFINED_TABLE].contains(&code)"
+  },
+  {
+    "name": "the-claims-are-of-one-connection",
+    "file": "src/catalog.rs",
+    "by": "core: asks_and_claims_hold_when_each_question_goes_by_another_connection",
+    "old": "CREATE TABLE IF NOT EXISTS siglake_claims (",
+    "new": "CREATE TEMP TABLE IF NOT EXISTS siglake_claims ("
+  },
+  {
+    "name": "what-ran-out-long-ago-stays-for-good",
+    "file": "src/catalog.rs",
+    "by": "core: what_ran_out_long_ago_is_cleared_by_the_next_to_begin",
+    "old": "&[Text(CATALOG_NAME), Number(LONG_AGO_MS)])",
+    "new": "&[Text(CATALOG_NAME), Number(LONG_AGO_MS * 100)])"
+  },
+  {
+    "name": "what-ran-out-just-now-is-cleared",
+    "file": "src/catalog.rs",
+    "by": "core: what_ran_out_long_ago_is_cleared_by_the_next_to_begin",
+    "old": "&[Text(CATALOG_NAME), Number(LONG_AGO_MS)])",
+    "new": "&[Text(CATALOG_NAME), Number(LONG_AGO_MS / 100)])"
+  },
+  {
+    "name": "of-two-that-make-the-tables-at-once-one-has-failed",
+    "file": "src/catalog.rs",
+    "by": "core: a_table_that_is_said_to_be_there_and_is_not_found_is_asked_for_again",
+    "old": "if !there || pause > LONGEST_PAUSE {",
+    "new": "if !there || pause > Duration::ZERO {"
+  },
+  {
+    "name": "a-renewal-claims-what-another-has-taken",
+    "file": "src/catalog.rs",
+    "by": "core: claims_are_renewed_by_one_question_which_says_whose_they_are_still",
+    "old": "WHERE k.catalog_name = $1 AND k.holder = $2 AND k.start_number = $3 ORDER BY",
+    "new": "WHERE k.catalog_name = $1 AND (k.holder = $2 AND k.start_number = $3 OR TRUE) ORDER BY"
+  },
+  {
+    "name": "a-renewal-is-of-every-start-of-a-name",
+    "file": "src/catalog.rs",
+    "by": "core: claims_are_renewed_by_one_question_which_says_whose_they_are_still",
+    "old": "WHERE k.catalog_name = $1 AND k.holder = $2 AND k.start_number = $3 ORDER BY",
+    "new": "WHERE k.catalog_name = $1 AND k.holder = $2 AND $3::bigint > 0 ORDER BY"
+  },
+  {
+    "name": "a-renewal-in-memory-is-of-every-start-of-a-name",
+    "file": "src/catalog.rs",
+    "by": "core: claims_are_renewed_by_one_question_which_says_whose_they_are_still",
+    "old": "said.claims.get_mut(commit).filter(|claim| claim.by == *by)",
+    "new": "said.claims.get_mut(commit).filter(|claim| claim.by.name == by.name)"
+  },
+  {
+    "name": "a-renewal-leaves-the-claims-their-time",
+    "file": "src/catalog.rs",
+    "by": "core: claims_are_renewed_by_one_question_which_says_whose_they_are_still",
+    "old": "SET until_ms = (SELECT {DB_NOW_MS}) + $7::bigint FROM own",
+    "new": "SET until_ms = k.until_ms + 0 * $7::bigint FROM own"
+  },
+  {
+    "name": "a-renewal-is-of-more-than-it-names",
+    "file": "src/catalog.rs",
+    "by": "core: claims_are_renewed_by_one_question_which_says_whose_they_are_still",
+    "old": " AND {one}.manifest = {other}.manifest\");",
+    "new": "\");"
+  },
+  {
+    "name": "claims-are-renewed-every-half-of-the-lease",
+    "file": "src/claims.rs",
+    "by": "core: claims_stand_for_as_long_as_they_are_renewed_whatever_their_holder_does",
+    "old": "(self.lease / 4).min(STANDS * 2 / 3)",
+    "new": "(self.lease / 2).min(STANDS)"
+  },
+  {
+    "name": "claims-are-renewed-for-good",
+    "file": "src/claims.rs",
+    "by": "core: claims_stand_for_as_long_as_they_are_renewed_whatever_their_holder_does",
+    "old": "        self.0.abort();",
+    "new": "        let _ = &self.0;"
+  },
+  {
+    "name": "a-renewal-that-failed-waits-for-its-next-turn",
+    "file": "src/claims.rs",
+    "by": "core: a_renewal_is_tried_again_and_what_another_has_taken_is_handed_over",
+    "old": "claims.clock.now() + AGAIN.min(every)",
+    "new": "claims.clock.now() + every"
+  },
+  {
+    "name": "what-another-has-taken-is-not-said",
+    "file": "src/claims.rs",
+    "by": "core: a_renewal_is_tried_again_and_what_another_has_taken_is_handed_over",
+    "old": "self.taken.0.send(commit).ok();",
+    "new": "drop(commit);"
+  },
+  {
+    "name": "what-is-let-go-of-is-renewed-still",
+    "file": "src/claims.rs",
+    "by": "core: a_renewal_is_tried_again_and_what_another_has_taken_is_handed_over",
+    "old": "held.commits.remove(&(table.clone(), manifest.clone()));",
+    "new": "let _ = (&mut *held, manifest);"
+  },
+  {
+    "name": "what-was-let-go-of-and-claimed-anew-is-said-to-be-taken",
+    "file": "src/claims.rs",
+    "by": "core: what_was_let_go_of_while_it_was_renewed_was_not_taken",
+    "old": "if held.commits.get(&commit) == Some(&claim) {",
+    "new": "if held.commits.get(&commit) >= Some(&claim) {"
+  },
+  {
+    "name": "a-claim-seen-to-have-run-out-is-anybodys-at-once",
+    "file": "src/claims.rs",
+    "by": "core: a_claim_that_has_run_out_is_a_wall_until_it_was_seen_to_stand_so",
+    "old": "now.saturating_sub(*since) >= STANDS",
+    "new": "now.saturating_sub(*since) >= STANDS / 1000"
+  },
+  {
+    "name": "a-claim-that-is-anybodys-is-said-to-be-a-wall",
+    "file": "src/claims.rs",
+    "by": "core: a_claim_that_has_run_out_is_a_wall_until_it_was_seen_to_stand_so",
+    "old": "began.saturating_sub(since) < STANDS",
+    "new": "began.saturating_sub(since) < STANDS * 1000"
+  },
+  {
+    "name": "a-claim-that-was-renewed-has-stood-since-it-first-ran-out",
+    "file": "src/claims.rs",
+    "by": "core: a_claim_that_has_run_out_is_a_wall_until_it_was_seen_to_stand_so",
+    "old": "was.stood() == claim.stood()",
+    "new": "was.by == claim.by"
+  },
+  {
+    "name": "a-look-that-is-not-answered-is-one-that-saw-it-stand",
+    "file": "src/claims.rs",
+    "by": "core: a_claim_that_has_run_out_is_a_wall_until_it_was_seen_to_stand_so",
+    "old": "        let mut standing = answer?;",
+    "new": "        let mut standing = answer.inspect_err(|_| run_out.clone_from(&before))?;"
+  },
+  {
+    "name": "claims-of-a-long-lease-are-renewed-by-its-quarter-alone",
+    "file": "src/claims.rs",
+    "by": "core: claims_stand_for_as_long_as_they_are_renewed_whatever_their_holder_does",
+    "old": "(self.lease / 4).min(STANDS * 2 / 3)",
+    "new": "(self.lease / 4)"
+  },
+  {
+    "name": "a-table-that-is-said-to-be-there-is-asked-for-once-more-and-no-more",
+    "file": "src/catalog.rs",
+    "by": "core: a_table_that_is_said_to_be_there_and_is_not_found_is_asked_for_again",
+    "old": "if !there || pause > LONGEST_PAUSE {",
+    "new": "if !there || pause > Duration::from_millis(10) {"
+  },
+  {
+    "name": "a-claim-that-its-own-start-does-not-know-of-is-a-wall-to-it",
+    "file": "src/claims.rs",
+    "by": "core: what_a_start_does_not_know_it_has_claimed_is_no_wall_to_itself turns_by_chance_leave_each_commit_to_one",
+    "old": "return held.commits.contains_key(&commit);",
+    "new": "return true;"
+  },
+  {
+    "name": "the-commits-wait-behind-a-renewal",
+    "file": "src/catalog.rs",
+    "by": "core: what_asks_and_claims_wait_for_is_waited_for_no_longer_than_it_may_and_by_no_commit",
+    "old": "let renewed = client.change(&renew, &[Text(CATALOG_NAME), Text(&by.name), Number(by.start), Texts(&namespaces), Texts(&tables), Texts(&manifests), Number(lease_ms)]).await;",
+    "new": "let renewed = client.query(&renew, &[Text(CATALOG_NAME), Text(&by.name), Number(by.start), Texts(&namespaces), Texts(&tables), Texts(&manifests), Number(lease_ms)]).await.map(|rows| (rows, 0));"
+  },
+  {
+    "name": "the-commits-wait-behind-a-look",
+    "file": "src/catalog.rs",
+    "by": "core: what_asks_and_claims_wait_for_is_waited_for_no_longer_than_it_may_and_by_no_commit",
+    "old": "client.change(&all, &[Text(CATALOG_NAME)]).await,",
+    "new": "client.query(&all, &[Text(CATALOG_NAME)]).await.map(|rows| (rows, 0)),"
+  },
+  {
+    "name": "the-commits-wait-behind-an-ask",
+    "file": "src/catalog.rs",
+    "by": "core: what_asks_and_claims_wait_for_is_waited_for_no_longer_than_it_may_and_by_no_commit",
+    "old": "let asked = client.change(&ask, &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table), Text(keeper), Number(rows as i64), Text(settings), Number(most_bytes as i64), Number(SCHEME), Number(lease_ms)]).await;",
+    "new": "let asked = client.query(&ask, &[Text(CATALOG_NAME), Text(&table.namespace), Text(&table.table), Text(keeper), Number(rows as i64), Text(settings), Number(most_bytes as i64), Number(SCHEME), Number(lease_ms)]).await.map(|rows| (rows, 0));"
+  },
+  {
+    "name": "a-claim-that-waited-in-vain-is-said-to-be-anothers",
+    "file": "src/catalog.rs",
+    "by": "core: what_asks_and_claims_wait_for_is_waited_for_no_longer_than_it_may_and_by_no_commit",
+    "old": "Err(err) if is_anothers(&err) => Ok(false),",
+    "new": "Err(err) if waited_out(&err) || is_anothers(&err) => Ok(false),"
+  },
+  {
+    "name": "claims-are-renewed-as-another-may-have-them",
+    "file": "src/claims.rs",
+    "by": "core: claims_stand_for_as_long_as_they_are_renewed_whatever_their_holder_does",
+    "old": "(self.lease / 4).min(STANDS * 2 / 3)",
+    "new": "(self.lease / 4).min(STANDS)"
+  },
+  {
+    "name": "a-renewal-claims-what-another-took-while-it-waited",
+    "file": "src/catalog.rs",
+    "by": "core: where_a_renewal_a_claim_and_a_letting_go_meet_the_second_goes_by_the_first",
+    "old": "ORDER BY k.table_namespace, k.table_name, k.manifest FOR UPDATE OF k) \\",
+    "new": "ORDER BY k.table_namespace, k.table_name, k.manifest) \\"
+  },
+  {
+    "name": "a-commit-that-another-took-meanwhile-is-let-go-of",
+    "file": "src/catalog.rs",
+    "by": "core: where_a_renewal_a_claim_and_a_letting_go_meet_the_second_goes_by_the_first",
+    "old": [
+      "ORDER BY manifest FOR UPDATE) \\",
+      "                     DELETE FROM siglake_claims WHERE {own} AND manifest IN (SELECT manifest FROM own)\""
+    ],
+    "new": [
+      "ORDER BY manifest) \\",
+      "                     DELETE FROM siglake_claims WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3 AND manifest IN (SELECT manifest FROM own)\""
+    ]
+  },
+  {
+    "name": "a-claim-refused-for-any-column-is-said-to-be-anothers",
+    "file": "src/catalog.rs",
+    "by": "core: a_claim_that_is_refused_for_another_column_is_not_said_to_be_anothers",
+    "old": " && said.column() == Some(\"holder\"))",
+    "new": ")"
+  },
+  {
+    "name": "the-tables-of-a-catalog-are-made-by-one-try-alone",
+    "file": "src/catalog.rs",
+    "by": "core: a_table_that_is_said_to_be_there_and_is_not_found_is_asked_for_again",
+    "old": "made(|| answered(within, client.batch_execute(&create))).await.context",
+    "new": "answered(within, client.batch_execute(&create)).await.context"
+  },
+  {
+    "name": "the-table-of-compactors-is-made-by-one-try-alone",
+    "file": "src/catalog.rs",
+    "by": "core: a_table_that_is_said_to_be_there_and_is_not_found_is_asked_for_again",
+    "old": "made(|| client.execute(COMPACTORS, &[])).await.context",
+    "new": "client.execute(COMPACTORS, &[]).await.context"
+  },
+  {
+    "name": "the-files-of-a-log-are-named-by-its-millisecond-alone",
+    "file": "src/wal.rs",
+    "by": "core: logs_that_begin_in_one_millisecond_name_their_files_apart of_two_servers_on_copies_of_one_log_begun_in_one_millisecond_the_second_loses_no_row",
+    "old": "    unix_ms * 1_000_000 + uuid::Uuid::now_v7().as_u128() as u64 % 1_000_000\n",
+    "new": "    unix_ms * 1_000_000\n"
+  },
+  {
+    "name": "a-footer-let-go-of-is-held-as-a-scan-reads-it",
+    "file": "query/src/parquet_io.rs",
+    "by": "reader: a_file_a_merge_copied_and_wrote_again_answers_as_files_with_no_copy",
+    "old": "            gone.push((std::mem::take(&mut footer.whole), std::mem::take(&mut footer.views)));\n",
+    "new": "            gone.push((if true { footer.whole.clone() } else { std::mem::take(&mut footer.whole) }, std::mem::take(&mut footer.views)));\n"
+  },
+  {
+    "name": "a-footer-kept-packed-is-read-from-the-store-again",
+    "file": "query/src/parquet_io.rs",
+    "by": "reader: a_file_a_merge_copied_and_wrote_again_answers_as_files_with_no_copy",
+    "old": "            if let Some(packed) = packed {\n                let started = Instant::now();\n                if let Ok(metadata) = unpack(&packed) {\n",
+    "new": "            if let Some(packed) = packed.filter(|_| false) {\n                let started = Instant::now();\n                if let Ok(metadata) = unpack(&packed) {\n"
+  },
+  {
+    "name": "a-table-is-made-over-one-that-its-catalog-no-longer-has",
+    "file": "src/iceberg.rs",
+    "by": "core: no_table_is_made_over_one_that_its_catalog_no_longer_has",
+    "old": [
+      "                    if !over_old || old.other.is_some() {",
+      "                        return Err(old.into());",
+      "                    }",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-later-version-that-cannot-be-read-is-no-table",
+    "file": "src/iceberg.rs",
+    "by": "core: a_first_start_that_was_cut_off_is_gone_on_with",
+    "old": "version_of(name).is_none_or(|version| version > 1));",
+    "new": "version_of(name).is_none());"
+  },
+  {
+    "name": "a-metadata-file-whose-name-says-no-version-is-no-table",
+    "file": "src/iceberg.rs",
+    "by": "core: a_first_start_that_was_cut_off_is_gone_on_with",
+    "old": "version_of(name).is_none_or(|version| version > 1));",
+    "new": "version_of(name).is_some_and(|version| version > 1));"
+  },
+  {
+    "name": "a-first-version-with-rows-is-no-table",
+    "file": "src/iceberg.rs",
+    "by": "core: a_first_start_that_was_cut_off_is_gone_on_with",
+    "old": [
+      "                old = true;",
+      ""
+    ],
+    "new": [
+      "                old = false;",
+      ""
+    ]
+  },
+  {
+    "name": "a-table-another-node-made-meanwhile-is-taken-for-an-old-one",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_that_another_node_has_made_by_then_is_not_an_old_one",
+    "old": [
+      "        return Ok(Lies::Made);",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-table-put-into-a-catalog-and-lost-by-it-is-its-directorys",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_put_into_a_catalog_and_lost_by_it_is_not_its_directorys_again",
+    "old": " && newest_of(true) >= newest_of(false) {",
+    "new": " {"
+  },
+  {
+    "name": "a-table-made-over-an-old-one-leaves-the-old-ones-lists",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_is_made_over_an_old_one_where_somebody_says_so",
+    "old": [
+      "                    for name in lists {",
+      ""
+    ],
+    "new": [
+      "                    for name in lists.into_iter().take(0) {",
+      ""
+    ]
+  },
+  {
+    "name": "a-table-made-over-an-old-one-takes-the-gathered-manifests-lists",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_is_made_over_an_old_one_where_somebody_says_so",
+    "old": "Some(_) if list_of(&object.location).is_some() => lists",
+    "new": "Some(name) if name.ends_with(\".files.json.zst\") => lists"
+  },
+  {
+    "name": "a-table-made-over-an-old-one-is-not-said",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_is_made_over_an_old_one_where_somebody_says_so",
+    "old": "if let Some(old) = over {",
+    "new": "if let Some(old) = over.filter(|_| false) {"
+  },
+  {
+    "name": "a-table-made-over-an-old-one-does-not-say-so-itself",
+    "file": "src/iceberg.rs",
+    "by": "core: upkeep_leaves_the_files_of_a_table_that_its_catalog_has_lost",
+    "old": [
+      "                    doc[\"properties\"][MADE_OVER_PROPERTY] = json!(\"true\");",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "of-two-tries-at-a-version-the-later-is-said",
+    "file": "src/iceberg.rs",
+    "by": "core: of_two_tries_at_a_version_the_one_that_was_made_is_said",
+    "old": "let said = listed.is_none_or(|listed| listed == state.snapshot_id());",
+    "new": "let said = true;"
+  },
+  {
+    "name": "the-oldest-version-is-said-to-be-the-newest-there",
+    "file": "src/iceberg.rs",
+    "by": "core: no_table_is_made_over_one_that_its_catalog_no_longer_has",
+    "old": "files.sort_unstable_by(|a, b| b.cmp(a));",
+    "new": "files.sort_unstable();"
+  },
+  {
+    "name": "a-metadata-file-that-says-no-place-is-a-version",
+    "file": "src/iceberg.rs",
+    "by": "core: no_table_is_made_over_one_that_its_catalog_no_longer_has",
+    "old": "said.trim_end_matches('/') == store.url.trim_end_matches('/'), \"version {version} says",
+    "new": "said.is_empty() || said.trim_end_matches('/') == store.url.trim_end_matches('/'), \"version {version} says"
+  },
+  {
+    "name": "a-commit-to-a-table-gone-from-the-catalog-does-not-say-so",
+    "file": "src/iceberg.rs",
+    "by": "core: a_commit_to_a_table_that_its_catalog_no_longer_has_says_so",
+    "old": "Ok(None) => return Err(self.no_longer_there(version, !matches!(of, CommitOf::Other)).await),",
+    "new": "Ok(None) => bail!(\"metadata version {version} exists but cannot be read\"),"
+  },
+  {
+    "name": "a-table-gone-from-the-catalog-is-read-as-if-it-had-nothing-new",
+    "file": "src/iceberg.rs",
+    "by": "core: a_compactor_deletes_nothing_of_a_table_that_its_catalog_has_lost a_commit_to_a_table_that_its_catalog_no_longer_has_says_so",
+    "old": "Named::Nothing => Err(self.no_longer_there(self.state.version, false).await),",
+    "new": "Named::Nothing => Ok(false),"
+  },
+  {
+    "name": "a-catalog-is-pointed-at-a-version-that-is-not-whole",
+    "file": "src/iceberg.rs",
+    "by": "core: a_catalog_is_pointed_at_a_version_that_is_there_whole",
+    "old": "if let (true, first) = (partial || !named.is_empty(), named.iter().min()) {",
+    "new": "if let (true, first) = (partial, named.iter().min()) {"
+  },
+  {
+    "name": "the-lists-of-a-line-that-was-left-stay",
+    "file": "src/iceberg.rs",
+    "by": "core: a_catalog_is_pointed_at_a_version_that_is_there_whole",
+    "old": "Some(of) if of != version => of < version,",
+    "new": "Some(of) if of != version => true,"
+  },
+  {
+    "name": "the-list-of-another-version-of-the-same-number-stays",
+    "file": "src/iceberg.rs",
+    "by": "core: a_catalog_is_pointed_at_a_version_that_is_there_whole",
+    "old": "list.version == version && list.snapshot_id == snapshot)",
+    "new": "list.version == version)"
+  },
+  {
+    "name": "a-table-made-over-another-by-an-older-release-loses-the-others-files",
+    "file": "src/upkeep.rs",
+    "by": "core: upkeep_leaves_the_files_of_a_table_that_its_catalog_has_lost a_compactor_deletes_nothing_of_a_table_that_its_catalog_has_lost",
+    "old": [
+      "        if let Some(other) = iceberg::anothers_files(store, unnamed).await? {",
+      "            return Err(other.into());",
+      "        }",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "another-tables-files-stay-where-somebody-lets-go-of-them",
+    "file": "src/upkeep.rs",
+    "by": "core: upkeep_leaves_the_files_of_a_table_that_its_catalog_has_lost",
+    "old": [
+      "    if anothers {",
+      "        // Last, so"
+    ],
+    "new": [
+      "    if false {",
+      "        // Last, so"
+    ]
+  },
+  {
+    "name": "another-tables-files-stay-where-a-table-was-made-over-them-on-purpose",
+    "file": "src/iceberg.rs",
+    "by": "core: upkeep_leaves_the_files_of_a_table_that_its_catalog_has_lost",
+    "old": [
+      "    if doc[\"properties\"][MADE_OVER_PROPERTY] == \"true\" {",
+      "        return Ok(None);",
+      "    }",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-node-that-lost-its-turn-to-make-the-table-stops-upkeep",
+    "file": "src/iceberg.rs",
+    "by": "core: upkeep_leaves_the_files_of_a_table_that_its_catalog_has_lost",
+    "old": "doc[\"table-uuid\"] != *own && doc[\"snapshots\"].as_array().is_some_and(|all| !all.is_empty()))",
+    "new": "doc[\"table-uuid\"] != *own)"
+  },
+  {
+    "name": "a-look-over-a-table-gone-from-its-catalog-is-a-good-one",
+    "file": "src/upkeep.rs",
+    "by": "core: upkeep_leaves_the_files_of_a_table_that_its_catalog_has_lost",
+    "old": "return if store.pointer.is_some() { Err(iceberg::no_table_at(store).await) } else { Ok(()) };",
+    "new": "return Ok(());"
+  },
+  {
+    "name": "a-compactor-makes-no-look-while-its-table-is-gone",
+    "file": "src/compact.rs",
+    "by": "core: a_compactor_deletes_nothing_of_a_table_that_its_catalog_has_lost",
+    "old": [
+      "            look_over_store(&table, cfg, &metrics, &mut look_over, &mut looked_over);",
+      ""
+    ],
+    "new": [
+      "            let _ = cfg;",
+      ""
+    ]
+  },
+  {
+    "name": "a-compactor-started-while-its-table-is-gone-says-nothing",
+    "file": "src/compact.rs",
+    "by": "core: a_compactor_deletes_nothing_of_a_table_that_its_catalog_has_lost",
+    "old": "                Ok(Some(old)) => unopened.say(format_args!(\"the table{called} has no compactor\"), &old.into()),",
+    "new": "                Ok(Some(_)) => {}"
+  },
+  {
+    "name": "requests-for-a-table-gone-from-the-catalog-are-told-that-there-is-none",
+    "file": "src/server.rs",
+    "by": "core: requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none",
+    "old": "Ok(FoundOf::Shut) => return Err(UNOPENED),",
+    "new": "Ok(FoundOf::Shut) => return Err(Refusal(StatusCode::NOT_FOUND, \"no table of that name\".into())),"
+  },
+  {
+    "name": "a-server-does-not-look-for-the-files-of-a-table-it-does-not-find",
+    "file": "src/server.rs",
+    "by": "core: requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none",
+    "old": "false => (false, crate::iceberg::Table::not_in_catalog(&store).await?),",
+    "new": "false => (false, None),"
+  },
+  {
+    "name": "a-server-says-at-each-request-that-a-table-is-gone",
+    "file": "src/server.rs",
+    "by": "core: requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none",
+    "old": "said.retain(|_, at| at.elapsed() < Duration::from_secs(60));",
+    "new": "said.retain(|_, at| at.elapsed() < Duration::ZERO);"
+  },
+  {
+    "name": "a-table-that-would-be-made-over-an-old-one-is-not-said-to-be",
+    "file": "src/server.rs",
+    "by": "core: requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none",
+    "old": "                        self.shut(&key, &format_args!(\"{err:#}\"));",
+    "new": "                        let _ = &err;"
+  },
+  {
+    "name": "a-server-told-to-make-a-table-over-old-files-does-not",
+    "file": "src/engine.rs",
+    "by": "core: a_server_does_not_start_over_a_table_that_its_catalog_no_longer_has",
+    "old": "over_old: args.make_over_old_files,",
+    "new": "over_old: false,"
+  },
+  {
+    "name": "create-table-told-to-make-a-table-over-old-files-does-not",
+    "file": "src/engine.rs",
+    "by": "core: requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none",
+    "old": "over_old: self.make_over_old_files,",
+    "new": "over_old: false,"
+  },
+  {
+    "name": "a-table-is-put-into-the-catalog-under-two-names",
+    "file": "src/catalog.rs",
+    "by": "core: a_catalog_is_pointed_at_a_version_that_is_there_whole",
+    "old": "    if let Some(other) = catalog.another_at(table, place).await? {",
+    "new": "    if let Some(other) = None::<TableName> {"
+  },
+  {
+    "name": "a-table-of-the-catalog-is-pointed-at-another-place",
+    "file": "src/catalog.rs",
+    "by": "core: a_catalog_is_pointed_at_a_version_that_is_there_whole",
+    "old": "filter(|was| location_of(was) != Some(place))",
+    "new": "filter(|was| location_of(was).is_none())"
+  },
+  {
+    "name": "a-place-that-is-not-there-is-made-by-pointing-at-it",
+    "file": "src/catalog.rs",
+    "by": "core: a_catalog_is_pointed_at_a_version_that_is_there_whole",
+    "old": [
+      "    if matches!(&sink, SinkSpec::Local(dir) if !dir.is_dir()) {",
+      "        bail!(\"{location} is not there\");",
+      "    }",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-server-whose-log-cannot-be-written-ends-by-a-signal",
+    "file": "src/wal.rs",
+    "by": "core: a_server_that_cannot_write_its_log_or_a_batch_ends_with_a_status a_server_killed_with_a_commit_out",
+    "old": [
+      "                    eprintln!(\"wal writer {shard} failed: {err:#}\");",
+      "                    crate::commit::end();",
+      ""
+    ],
+    "new": [
+      "                    eprintln!(\"wal writer {shard} failed: {err:#}\");",
+      "                    std::process::abort();",
+      ""
+    ]
+  },
+  {
+    "name": "a-server-whose-batch-cannot-be-written-goes-on",
+    "file": "src/pipeline.rs",
+    "by": "core: a_server_that_cannot_write_its_log_or_a_batch_ends_with_a_status a_server_killed_with_a_commit_out",
+    "old": [
+      "            eprintln!(\"worker {}: flush failed: {err:#}\", self.id);",
+      "            crate::commit::end();",
+      ""
+    ],
+    "new": [
+      "            eprintln!(\"worker {}: flush failed: {err:#}\", self.id);",
+      ""
+    ]
+  },
+  {
+    "name": "a-commit-is-made-though-its-log-has-failed",
+    "file": "src/commit.rs",
+    "by": "core: a_server_that_cannot_write_its_log_or_a_batch_ends_with_a_status a_server_killed_with_a_commit_out",
+    "old": [
+      "                        eprintln!(\"commit not made: {err:#}\");",
+      "                        end();",
+      ""
+    ],
+    "new": [
+      "                        eprintln!(\"commit not made: {err:#}\");",
+      ""
+    ]
+  },
+  {
+    "name": "only-the-first-of-another-tables-versions-are-looked-at",
+    "file": "src/iceberg.rs",
+    "by": "core: the_newest_of_many_versions_of_another_table_is_said",
+    "old": "    let files = unnamed.iter().map(",
+    "new": "    let mut unnamed = unnamed;\n    unnamed.sort();\n    unnamed.truncate(64);\n    let files = unnamed.iter().map("
+  },
+  {
+    "name": "a-tables-own-tries-are-taken-for-anothers",
+    "file": "src/iceberg.rs",
+    "by": "core: the_newest_of_many_versions_of_another_table_is_said",
+    "old": "is_ok_and(|doc| doc[\"table-uuid\"] != *own && ",
+    "new": "is_ok_and(|doc| "
+  },
+  {
+    "name": "another-table-whose-newest-versions-cannot-be-read-is-none",
+    "file": "src/iceberg.rs",
+    "by": "core: the_newest_of_many_versions_of_another_table_is_said",
+    "old": "        Looked::NoFurther => None,\n        Looked::AtAll => return Ok(None),",
+    "new": "        Looked::NoFurther | Looked::AtAll => return Ok(None),"
+  },
+  {
+    "name": "a-store-that-does-not-answer-has-no-version",
+    "file": "src/iceberg.rs",
+    "by": "core: no_table_is_made_over_one_that_its_catalog_no_longer_has",
+    "old": "get(store, &store.key(&relative)).await?.filter(|bytes| anothers(bytes))",
+    "new": "get(store, &store.key(&relative)).await.ok().flatten().filter(|bytes| anothers(bytes))"
+  },
+  {
+    "name": "a-table-that-goes-from-its-catalog-while-upkeep-looks-loses-its-files",
+    "file": "src/iceberg.rs",
+    "by": "core: no_table_is_made_over_one_that_its_catalog_no_longer_has",
+    "old": "let Some(at) = pointer.current().await? else { return Err(no_table_at(store).await) };",
+    "new": "let Some(at) = pointer.current().await? else { return Ok(Value::Null) };"
+  },
+  {
+    "name": "a-table-is-made-over-one-that-has-another-name",
+    "file": "src/iceberg.rs",
+    "by": "core: no_table_is_made_over_one_that_its_catalog_has_under_another_name",
+    "old": "if !over_old || old.other.is_some() {",
+    "new": "if !over_old {"
+  },
+  {
+    "name": "a-server-of-several-makes-every-lost-table-anew",
+    "file": "src/server.rs",
+    "by": "core: requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none",
+    "old": "anyhow::ensure!(own || !args.engine.make_over_old_files,",
+    "new": "anyhow::ensure!(true || own || !args.engine.make_over_old_files,"
+  },
+  {
+    "name": "a-table-is-registered-under-a-second-name",
+    "file": "src/catalog.rs",
+    "by": "core: a_table_that_went_on_in_a_catalog_is_not_registered_as_it_was",
+    "old": "    if let Some(other) = catalog.another_at(table, &store.url).await? {",
+    "new": "    if let Some(other) = None::<TableName> {"
+  },
+  {
+    "name": "a-table-is-registered-as-it-was-before-it-went-on-in-a-catalog",
+    "file": "src/catalog.rs",
+    "by": "core: a_table_that_went_on_in_a_catalog_is_not_registered_as_it_was",
+    "old": ".filter(|later| *later > newest) {",
+    "new": ".filter(|_| false) {"
+  },
+  {
+    "name": "a-look-goes-on-by-a-line-of-versions-that-the-catalog-has-left",
+    "file": "src/iceberg.rs",
+    "by": "core: a_look_deletes_nothing_once_the_catalog_names_another_line_of_versions",
+    "old": "        ensure!(goes_on, \"the catalog at {} names version {} of {} now,",
+    "new": "        ensure!(goes_on || true, \"the catalog at {} names version {} of {} now,"
+  },
+  {
+    "name": "a-look-does-not-ask-again-before-it-deletes",
+    "file": "src/upkeep.rs",
+    "by": "core: a_look_deletes_nothing_once_the_catalog_names_another_line_of_versions",
+    "old": "        line.goes_on(store).await?;",
+    "new": ""
+  },
+  {
+    "name": "a-look-takes-any-later-version-for-one-of-its-line",
+    "file": "src/iceberg.rs",
+    "by": "core: a_look_deletes_nothing_once_the_catalog_names_another_line_of_versions",
+    "old": "std::slice::from_ref(&at.location)).await? == Some(true);",
+    "new": "std::slice::from_ref(&at.location)).await? != None;"
+  },
+  {
+    "name": "a-servers-own-setting-makes-the-tables-of-requests-anew",
+    "file": "src/server.rs",
+    "by": "core: a_servers_own_table_is_made_anew_and_none_that_requests_name requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none",
+    "old": "template: EngineArgs { make_over_old_files: false, ..args.engine.clone() },",
+    "new": "template: args.engine.clone(),"
+  },
+  {
+    "name": "a-workspaces-three-tables-are-made-anew-in-one-command",
+    "file": "src/server.rs",
+    "by": "core: requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none a_servers_own_table_is_made_anew_and_none_that_requests_name",
+    "old": "anyhow::ensure!(!args.engine.make_over_old_files, \"--make-over-old-files is for one table: give it",
+    "new": "anyhow::ensure!(true || !args.engine.make_over_old_files, \"--make-over-old-files is for one table: give it"
+  },
+  {
+    "name": "a-lost-table-of-spans-is-made-anew-as-one-of-logs",
+    "file": "src/iceberg.rs",
+    "by": "core: a_command_that_is_named_for_a_table_says_its_root_its_name_and_its_kind",
+    "old": "told.as_deref().unwrap_or(",
+    "new": "told.as_deref().and(None).unwrap_or("
+  },
+  {
+    "name": "upkeep-by-hand-is-not-told-the-tables-kind",
+    "file": "src/iceberg.rs",
+    "by": "core: a_command_that_is_named_for_a_table_says_its_root_its_name_and_its_kind",
+    "old": "newest, told: told_of(&doc).unwrap_or_default() }",
+    "new": "newest, told: told_of(&doc).filter(|_| false).unwrap_or_default() }"
+  },
+  {
+    "name": "a-table-that-has-another-name-is-said-to-be-lost",
+    "file": "src/iceberg.rs",
+    "by": "core: no_table_is_made_over_one_that_its_catalog_has_under_another_name requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none",
+    "old": "false => pointer.catalog.another_at(&pointer.table, &store.url).await?,",
+    "new": "false => pointer.catalog.another_at(&pointer.table, &store.url).await?.filter(|_| false),"
+  },
+  {
+    "name": "a-manifest-list-that-does-not-come-makes-a-version-unreadable",
+    "file": "src/iceberg.rs",
+    "by": "core: no_table_is_made_over_one_that_its_catalog_no_longer_has",
+    "old": [
+      "Err(err) if err.chain().any(|cause| cause.is::<object_store::Error>()) => return Err(err),",
+      "                Err(_) => continue,"
+    ],
+    "new": [
+      "Err(_) => continue,"
+    ]
+  },
+  {
+    "name": "another-tables-one-version-that-cannot-be-read-is-no-table",
+    "file": "src/iceberg.rs",
+    "by": "core: the_newest_of_many_versions_of_another_table_is_said",
+    "old": "Ok(if tries == 0 { Looked::AtAll } else { Looked::NoFurther })",
+    "new": "Ok(Looked::AtAll)"
+  },
+  {
+    "name": "a-table-is-made-over-an-empty-one-that-has-another-name",
+    "file": "src/iceberg.rs",
+    "by": "core: no_table_is_made_over_one_that_its_catalog_has_under_another_name",
+    "old": "    if !old && other.is_none() {",
+    "new": "    if !old {"
+  },
+  {
+    "name": "another-table-that-was-let-go-of-stops-every-look",
+    "file": "src/upkeep.rs",
+    "by": "core: the_newest_of_many_versions_of_another_table_is_said upkeep_leaves_the_files_of_a_table_that_its_catalog_has_lost",
+    "old": [
+      "            bytes += later[&path];",
+      "            gone.push(path);"
+    ],
+    "new": [
+      "            bytes += later[&path];"
+    ]
+  },
+  {
+    "name": "letting-go-of-another-table-takes-the-tables-own-tries",
+    "file": "src/iceberg.rs",
+    "by": "core: the_newest_of_many_versions_of_another_table_is_said",
+    "old": ".filter(|bytes| is_anothers(bytes, own)).map(|_| relative)",
+    "new": ".map(|_| relative)"
+  },
+  {
+    "name": "a-commit-is-made-on-an-older-version-than-the-one-held",
+    "file": "src/iceberg.rs",
+    "by": "core: nothing_is_committed_on_a_version_older_than_the_one_held",
+    "old": "} else if version < self.state.version {",
+    "new": "} else if version < 1 {"
+  },
+  {
+    "name": "a-version-made-without-the-one-held-is-gone-on-from",
+    "file": "src/iceberg.rs",
+    "by": "core: nothing_is_committed_on_a_version_older_than_the_one_held",
+    "old": "if named.leaves_out(&self.state) {",
+    "new": "if named.version < 1 {"
+  },
+  {
+    "name": "another-tables-version-is-gone-on-from",
+    "file": "src/iceberg.rs",
+    "by": "core: nothing_is_committed_on_a_version_older_than_the_one_held",
+    "old": [
+      "        if self.doc[\"table-uuid\"] != held.doc[\"table-uuid\"] {",
+      "            return true;",
+      "        }",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-version-from-which-the-one-held-has-been-expired-is-not-gone-on-from",
+    "file": "src/iceberg.rs",
+    "by": "core: nothing_is_committed_on_a_version_older_than_the_one_held",
+    "old": "snapshots.iter().any(before) && !snapshots",
+    "new": "!snapshots"
+  },
+  {
+    "name": "a-commit-not-made-for-an-older-version-leaves-its-manifest-list",
+    "file": "src/iceberg.rs",
+    "by": "core: nothing_is_committed_on_a_version_older_than_the_one_held",
+    "old": "if err.is::<SetBack>() && unanswered.0.is_empty() {",
+    "new": "if false && unanswered.0.is_empty() {"
+  },
+  {
+    "name": "what-may-have-been-committed-loses-its-files-where-its-writer-gives-up",
+    "file": "src/iceberg.rs",
+    "by": "core: what_may_have_been_committed_keeps_its_files_where_its_writer_gives_up",
+    "old": "if err.is::<SetBack>() && unanswered.0.is_empty() {",
+    "new": "if err.is::<SetBack>() {"
+  },
+  {
+    "name": "a-table-set-back-is-not-counted",
+    "file": "src/iceberg.rs",
+    "by": "core: nothing_is_committed_on_a_version_older_than_the_one_held",
+    "old": [
+      "                SET_BACK.1.fetch_add(1, Relaxed);",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-commit-is-given-up-for-a-catalog-that-lags",
+    "file": "src/iceberg.rs",
+    "by": "core: a_commit_made_is_not_given_up_for_a_catalog_that_lags",
+    "old": "if self.store.pointer.is_some() && latest.location == self.state.location {",
+    "new": "if false && latest.location == self.state.location {"
+  },
+  {
+    "name": "a-servers-commit-does-not-wait-while-its-table-is-set-back",
+    "file": "src/iceberg.rs",
+    "by": "core: a_servers_commit_waits_while_the_catalog_names_an_older_version",
+    "old": "is_some_and(|stops| matches!(of, CommitOf::Rows) || !stops.load(Relaxed))",
+    "new": "is_some_and(|stops| matches!(of, CommitOf::Rows) && !stops.load(Relaxed))"
+  },
+  {
+    "name": "a-server-told-to-stop-waits-on-while-its-table-is-set-back",
+    "file": "src/iceberg.rs",
+    "by": "core: a_servers_commit_waits_while_the_catalog_names_an_older_version",
+    "old": "matches!(of, CommitOf::Rows) || !stops.load(Relaxed)",
+    "new": "!matches!(of, CommitOf::Other) || !stops.load(Relaxed)"
+  },
+  {
+    "name": "rows-without-a-log-are-let-go-of-at-a-stop",
+    "file": "src/iceberg.rs",
+    "by": "core: a_servers_commit_waits_while_the_catalog_names_an_older_version",
+    "old": "matches!(of, CommitOf::Rows) || !stops.load(Relaxed)",
+    "new": "!stops.load(Relaxed)"
+  },
+  {
+    "name": "a-table-is-opened-at-an-older-version-than-was-made",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_is_not_opened_at_an_older_version_than_was_made_of_it",
+    "old": "if let Some(later) = made_later(&store, state.version, &state.doc, false).await? {",
+    "new": "if let Some(later) = made_later(&store, u64::MAX, &state.doc, false).await? {"
+  },
+  {
+    "name": "a-start-does-not-ask-a-catalog-that-lags-again",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_is_not_opened_at_an_older_version_than_was_made_of_it",
+    "old": [
+      "                        if !still_named(pointer, location).await? {",
+      "                            continue;"
+    ],
+    "new": [
+      "                        if false {",
+      "                            continue;"
+    ]
+  },
+  {
+    "name": "a-try-at-the-lists-version-is-taken-for-the-version",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_is_not_opened_at_an_older_version_than_was_made_of_it",
+    "old": [
+      "        if later[\"current-snapshot-id\"].as_i64().unwrap_or(-1) != list.snapshot_id {",
+      "            continue;",
+      "        }",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-list-of-another-table-stops-a-start",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_is_not_opened_at_an_older_version_than_was_made_of_it",
+    "old": [
+      "        if later[\"table-uuid\"] != doc[\"table-uuid\"] {",
+      "            return Ok(None);",
+      "        }",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-table-gone-on-with-from-an-older-version-has-the-later-ones-lists",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_is_not_opened_at_an_older_version_than_was_made_of_it",
+    "old": [
+      "                        lists_of_no_version(&store, &relative).await?;",
+      "                        eprintln!(\"the table {} is gone on with"
+    ],
+    "new": "                        eprintln!(\"the table {} is gone on with"
+  },
+  {
+    "name": "upkeep-goes-by-an-older-version-than-was-made",
+    "file": "src/upkeep.rs",
+    "by": "core: a_table_is_not_opened_at_an_older_version_than_was_made_of_it",
+    "old": [
+      "    iceberg::not_set_back(store).await?;",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "a-catalog-that-lags-for-a-moment-stops-upkeep",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_is_not_opened_at_an_older_version_than_was_made_of_it",
+    "old": "Some(held) if still_named(pointer, &at.location).await? =>",
+    "new": "Some(held) =>"
+  },
+  {
+    "name": "a-list-of-another-version-of-its-number-is-read",
+    "file": "src/iceberg.rs",
+    "by": "core: a_list_of_another_version_of_the_same_number_is_not_read",
+    "old": " && list.is_of(store, Some(&at.location)));",
+    "new": ");"
+  },
+  {
+    "name": "a-list-does-not-say-which-version-it-is-of",
+    "file": "src/iceberg.rs",
+    "by": "core: a_list_of_another_version_of_the_same_number_is_not_read",
+    "old": [
+      "            metadata: self.state.location.as_deref().map(|location| shorten(store, location)),",
+      ""
+    ],
+    "new": [
+      "            metadata: None,",
+      ""
+    ]
+  },
+  {
+    "name": "the-list-of-another-version-of-its-number-is-left-under-the-fixed-name",
+    "file": "src/iceberg.rs",
+    "by": "core: a_list_of_another_version_of_the_same_number_is_not_read",
+    "old": " && list.is_of(&self.store, self.state.location.as_deref()));",
+    "new": ");"
+  },
+  {
+    "name": "a-stop-while-a-table-is-set-back-counts-no-rows-that-came-since",
+    "file": "src/commit.rs",
+    "by": "core: a_server_whose_table_was_set_back a_server_killed_with_a_commit_out",
+    "old": [
+      "            *rows += pending.iter().map(|file| file.rows).sum::<u64>();",
+      ""
+    ],
+    "new": ""
+  },
+  {
+    "name": "requests-are-answered-for-by-rows-that-left-the-table",
+    "file": "src/commit.rs",
+    "by": "core: a_server_whose_table_was_set_back a_server_killed_with_a_commit_out",
+    "old": "if crate::seen::forget(&log.dir)? > 0 {",
+    "new": "if crate::seen::WINDOW_SECS.load(Relaxed) == u64::MAX && crate::seen::forget(&log.dir)? > 0 {"
+  },
+  {
+    "name": "a-servers-upkeep-goes-by-an-older-version-than-it-has",
+    "file": "src/commit.rs",
+    "by": "core: a_servers_upkeep_deletes_nothing_while_its_table_is_set_back a_server_killed_with_a_commit_out",
+    "old": "let asked = match table.is_set_back().await {",
+    "new": "let asked = match anyhow::Ok(()) {"
+  },
+  {
+    "name": "requests-for-a-table-that-is-set-back-say-so-at-each",
+    "file": "src/server.rs",
+    "by": "core: requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none",
+    "old": "err.is::<crate::iceberg::NotInCatalog>() || err.is::<crate::iceberg::SetBack>()",
+    "new": "err.is::<crate::iceberg::NotInCatalog>()"
+  },
+  {
+    "name": "a-compactor-that-starts-on-a-table-set-back-ends",
+    "file": "src/compact.rs",
+    "by": "core: a_compactor_deletes_nothing_of_a_table_that_its_catalog_has_lost",
+    "old": "crate::catalog::waited_out(&err) || err.is::<SetBack>() =>",
+    "new": "crate::catalog::waited_out(&err) =>"
+  },
+  {
+    "name": "a-compactor-looks-over-a-table-that-is-set-back",
+    "file": "src/compact.rs",
+    "by": "core: a_compactor_deletes_nothing_of_a_table_that_its_catalog_has_lost",
+    "old": "merger.keeping() && !leaving && !set_back {",
+    "new": "merger.keeping() && !leaving {"
+  },
+  {
+    "name": "a-table-that-is-pointed-back-keeps-anothers-list-of-files",
+    "file": "src/catalog.rs",
+    "by": "core: a_table_is_not_opened_at_an_older_version_than_was_made_of_it",
+    "old": "if let Err(err) = crate::iceberg::list_again(&store).await {",
+    "new": "if let Err(err) = Ok::<(), anyhow::Error>(()) {"
+  },
+  {
+    "name": "a-table-that-is-set-back-is-closed-for-want-of-requests",
+    "file": "src/server.rs",
+    "by": "core: a_table_that_is_set_back_is_not_closed_for_want_of_requests a_table_no_request_names_is_closed_and_opened_again_when_one_does",
+    "old": "Slot::Open(table) if table.refused() || table.is_set_back() => None,",
+    "new": "Slot::Open(table) if table.refused() || (false && table.is_set_back()) => None,"
+  },
+  {
+    "name": "a-command-goes-on-from-an-older-version-of-a-table",
+    "file": "src/server.rs",
+    "by": "core: requests_for_a_table_that_its_catalog_no_longer_has_are_not_told_that_there_is_none a_servers_own_table_is_made_anew_and_none_that_requests_name",
+    "old": "anyhow::ensure!(!engine.go_on_from_older_version,",
+    "new": "anyhow::ensure!(true || !engine.go_on_from_older_version,"
+  },
+  {
+    "name": "a-table-is-gone-on-with-from-an-older-version-that-is-not-whole",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_is_not_opened_at_an_older_version_than_was_made_of_it",
+    "old": "                        whole_at(&store, &relative).await.with_context(not)?;\n",
+    "new": ""
+  },
+  {
+    "name": "a-table-that-has-two-names-is-gone-on-with-from-an-older-version",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_is_not_opened_at_an_older_version_than_was_made_of_it",
+    "old": "pointer.catalog.another_at(&pointer.table, &store.url).await.with_context(not)? {",
+    "new": "pointer.catalog.another_at(&pointer.table, &store.url).await.with_context(not)?.filter(|_| false) {"
+  },
+  {
+    "name": "a-look-that-cannot-ask-for-a-lock-goes-on",
+    "file": "src/iceberg.rs",
+    "by": "core: a_look_that_cannot_ask_for_a_lock_deletes_nothing",
+    "old": "        let Some(now) = pointer.current().await? else { return Err(no_table_at(store).await) };\n        if now.location == at.location {",
+    "new": "        let now = match pointer.current().await {\n            Err(err) if crate::catalog::waited_out(&err) => return Ok(()),\n            now => now?,\n        };\n        let Some(now) = now else { return Err(no_table_at(store).await) };\n        if now.location == at.location {"
+  },
+  {
+    "name": "requests-are-forgotten-once-their-rows-have-left-the-table",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_is_not_opened_at_an_older_version_than_was_made_of_it",
+    "old": "                        leaving().with_context(not)?;\n                        lists_of_no_version(&store, &relative).await?;\n",
+    "new": "                        lists_of_no_version(&store, &relative).await?;\n                        leaving().with_context(not)?;\n"
+  },
+  {
+    "name": "a-commit-is-made-on-the-version-before-one-that-its-program-has-not-had",
+    "file": "src/iceberg.rs",
+    "by": "core: nothing_is_committed_on_the_version_held_where_a_later_one_was_made",
+    "old": "            let asks = matches!(of, CommitOf::Other) || self.behind.by_list().is_some();",
+    "new": "            let asks = self.behind.by_list().is_some();"
+  },
+  {
+    "name": "a-later-versions-list-is-written-over",
+    "file": "src/iceberg.rs",
+    "by": "core: nothing_is_committed_on_the_version_held_where_a_later_one_was_made",
+    "old": "            if current.is_some_and(|bytes| this_version(&bytes)) || !self.none_later().await? {",
+    "new": "            if current.is_some_and(|bytes| this_version(&bytes)) {"
+  },
+  {
+    "name": "a-later-version-that-was-found-is-forgotten-at-the-next-look",
+    "file": "src/iceberg.rs",
+    "by": "core: nothing_is_committed_on_the_version_held_where_a_later_one_was_made",
+    "old": "            if self.behind.by_list().is_some() && !self.none_later().await? {",
+    "new": "            if false {"
+  },
+  {
+    "name": "rows-are-committed-on-the-version-before-one-that-was-found",
+    "file": "src/iceberg.rs",
+    "by": "core: nothing_is_committed_on_the_version_held_where_a_later_one_was_made",
+    "old": "            let asks = matches!(of, CommitOf::Other) || self.behind.by_list().is_some();",
+    "new": "            let asks = matches!(of, CommitOf::Other);"
+  },
+  {
+    "name": "a-server-that-finds-a-later-version-does-not-wait-for-it",
+    "file": "src/iceberg.rs",
+    "by": "core: a_server_that_finds_that_a_later_version_was_made_waits_for_it",
+    "old": "                    true if !self.waits(of) => return Err(err),",
+    "new": "                    true => return Err(err),"
+  },
+  {
+    "name": "a-server-that-stops-waits-for-a-later-version-that-it-found",
+    "file": "src/iceberg.rs",
+    "by": "core: a_server_that_finds_that_a_later_version_was_made_waits_for_it",
+    "old": "                    true if !self.waits(of) => return Err(err),",
+    "new": "                    true if self.stops.is_none() => return Err(err),"
+  },
+  {
+    "name": "a-store-that-does-not-answer-has-no-later-version",
+    "file": "src/iceberg.rs",
+    "by": "core: a_store_that_does_not_answer_does_not_say_that_no_later_version_was_made",
+    "old": "        got => got.context(\"whether a later version of the table was made than the catalog names is not known\"),",
+    "new": "        got => anyhow::Ok(got.unwrap_or_default()),"
+  },
+  {
+    "name": "a-list-that-may-not-be-read-stops-a-start",
+    "file": "src/iceberg.rs",
+    "by": "core: a_store_that_does_not_answer_does_not_say_that_no_later_version_was_made",
+    "old": "        Err(err) if may_not_read(&err) && !found => Ok(None),",
+    "new": "        Err(err) if false && may_not_read(&err) && !found => Ok(None),"
+  },
+  {
+    "name": "a-later-version-that-the-catalog-names-stops-a-compactor",
+    "file": "src/iceberg.rs",
+    "by": "core: nothing_is_committed_on_the_version_held_where_a_later_one_was_made",
+    "old": "                if found.is_none() && !still_named(pointer, location).await? {",
+    "new": "                if false {"
+  },
+  {
+    "name": "a-later-version-that-was-found-is-given-up-for-a-refusal",
+    "file": "src/iceberg.rs",
+    "by": "core: a_later_version_that_was_found_is_not_given_up_for_a_refusal",
+    "old": "        Err(err) if may_not_read(&err) && !found => Ok(None),",
+    "new": "        Err(err) if may_not_read(&err) => Ok(None),"
+  },
+  {
+    "name": "the-catalog-is-not-heard-while-the-list-is-refused",
+    "file": "src/iceberg.rs",
+    "by": "core: a_later_version_that_was_found_is_not_given_up_for_a_refusal",
+    "old": "        if found.is_some() && !still_named(pointer, location).await? {",
+    "new": "        if false {"
+  },
+  {
+    "name": "the-list-of-a-later-version-is-read-again-each-time",
+    "file": "src/iceberg.rs",
+    "by": "core: a_later_version_that_was_found_is_not_given_up_for_a_refusal",
+    "old": "            Some((held, read)) if read.elapsed() < Behind::LIST_READ_EVERY => held.clone(),",
+    "new": "            Some((held, read)) if false && read.elapsed() < Behind::LIST_READ_EVERY => held.clone(),"
+  },
+  {
+    "name": "a-store-that-may-not-be-listed-stops-a-commit",
+    "file": "src/iceberg.rs",
+    "by": "core: a_store_that_may_not_be_listed_stops_no_commit",
+    "old": "            Err(err) if may_not_read(&err) => Vec::new(),",
+    "new": "            Err(err) if false && may_not_read(&err) => Vec::new(),"
+  },
+  {
+    "name": "whether-a-later-version-was-made-is-asked-once",
+    "file": "src/iceberg.rs",
+    "by": "core: whether_a_later_version_was_made_is_asked_before_each_try",
+    "old": [
+      "        loop {",
+      "            // Asked before each try: what kept the last from being made may have ended with a database that was put back.",
+      "            let asks = matches!(of, CommitOf::Other) || self.behind.by_list().is_some();"
+    ],
+    "new": [
+      "        let mut tried = false;",
+      "        loop {",
+      "            let asks = !std::mem::replace(&mut tried, true) && (matches!(of, CommitOf::Other) || self.behind.by_list().is_some());"
+    ]
+  },
+  {
+    "name": "the-requests-of-an-old-table-are-remembered-for-the-one-made-over-it",
+    "file": "src/iceberg.rs",
+    "by": "core: a_table_is_made_over_an_old_one_where_somebody_says_so",
+    "old": "                    leaving().context(\"--make-over-old-files is given, and no table is made: nothing is changed\")?;",
+    "new": ""
+  },
+  {
+    "name": "a-new-table-of-a-lower-number-is-called-a-catalog-put-back",
+    "file": "src/iceberg.rs",
+    "by": "core: another_table_that_was_made_in_its_place_is_not_called_a_catalog_put_back",
+    "old": "self.set_back(pointer, version, false, self.another_since(&at.location).await)",
+    "new": "self.set_back(pointer, version, false, None)"
+  },
+  {
+    "name": "a-new-table-of-a-higher-number-is-called-a-catalog-put-back",
+    "file": "src/iceberg.rs",
+    "by": "core: another_table_that_was_made_in_its_place_is_not_called_a_catalog_put_back",
+    "old": "self.set_back(pointer, version, true, made_since(&named.doc, &self.state.doc))",
+    "new": "self.set_back(pointer, version, true, None)"
+  },
+  {
+    "name": "the-table-that-was-there-first-is-called-the-new-one",
+    "file": "src/iceberg.rs",
+    "by": "core: another_table_that_was_made_in_its_place_is_not_called_a_catalog_put_back",
+    "old": "(named > held).then_some(named.0)",
+    "new": "(named != held).then_some(named.0)"
+  },
+  {
+    "name": "a-new-table-is-left-out-by-the-command-of-the-line",
+    "file": "src/iceberg.rs",
+    "by": "core: another_table_that_was_made_in_its_place_is_not_called_a_catalog_put_back",
+    "old": " in docs/running.md\");",
+    "new": " in docs/running.md: siglake catalog point {table} {file}\");"
+  },
+  {
+    "name": "the-file-of-a-new-table-is-read-at-every-try",
+    "file": "src/iceberg.rs",
+    "by": "core: another_table_that_was_made_in_its_place_is_not_called_a_catalog_put_back",
+    "old": "at == location && read.elapsed() < Self::LIST_READ_EVERY",
+    "new": "at == location && read.elapsed() < Duration::ZERO"
+  },
+  {
+    "name": "a-table-that-is-to-be-measured-is-held-until-it-is",
+    "file": "query/src/kept.rs",
+    "by": "reader: a_table_let_go_of_is_freed_though_what_a_question_left_to_be_done_has_something_of_it",
+    "old": "            self.touched.lock().expect(\"the tables touched\").push(Arc::downgrade(one));",
+    "new": "            self.touched.lock().expect(\"the tables touched\").push({ std::mem::forget(one.clone()); Arc::downgrade(one) });"
+  },
+  {
+    "name": "a-table-let-go-of-is-measured-again",
+    "file": "query/src/kept.rs",
+    "by": "reader: a_table_let_go_of_is_not_measured_again",
+    "old": "tables.iter().filter(|one| there.placed.contains_key(&(Arc::as_ptr(&one.table) as usize))).collect()",
+    "new": "tables.iter().filter(|one| true || there.placed.contains_key(&(Arc::as_ptr(&one.table) as usize))).collect()"
+  },
+  {
+    "name": "a-token-from-standard-input-is-read-whole",
+    "file": "client/src/config.rs",
+    "by": "client: a_token_line_is_the_first_line_and_read_no_further",
+    "old": "input.take(MOST_TOKEN + 1).read_line(&mut line)",
+    "new": "input.take(MOST_TOKEN + 1).read_to_string(&mut line)"
+  },
+  {
+    "name": "a-token-line-longer-than-a-token-may-be-is-taken-cut-short",
+    "file": "client/src/config.rs",
+    "by": "client: a_token_line_longer_than_a_token_may_be_is_refused",
+    "old": [
+      "    if line.len() as u64 > MOST_TOKEN {",
+      "        return Err(Failure::config(format!(\"the token from {from} is longer than {MOST_TOKEN} bytes: it is to hold a token and nothing else\")));",
+      "    }"
+    ],
+    "new": ""
   }
 ]

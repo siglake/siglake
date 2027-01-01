@@ -429,12 +429,27 @@ fn every_thread_that_reads_a_question_has_the_stack_for_it() {
     let reader = started("stacks", &["--listen", "127.0.0.1:0", "--long-threads", "1"], &[]);
     assert_eq!(ask(&reader, &[], "select count(*) as n from range(0, 10)").0, "200");
     let process = format!("/proc/{}", reader.child.as_ref().unwrap().id());
+    // A thread that has only begun has the name of the one that began it, and what
+    // answered need not have waited for the one thread of the long questions: on a
+    // machine with much else to do that may begin later. All are looked at once each
+    // kind goes by its own name.
+    let kinds = ["siglake-http", "siglake-long", "tokio-rt-worker"];
+    let began = Instant::now();
+    loop {
+        let threads = std::fs::read_dir(format!("{process}/task")).unwrap();
+        let named: Vec<_> = threads.filter_map(|thread| std::fs::read_to_string(thread.ok()?.path().join("comm")).ok()).collect();
+        if kinds.iter().all(|kind| named.iter().any(|name| name.trim() == *kind)) {
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(10), "not every kind of thread has begun: {named:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let mut seen = std::collections::BTreeSet::new();
     for thread in std::fs::read_dir(format!("{process}/task")).unwrap() {
         let thread = thread.unwrap().path();
         let named = || std::fs::read_to_string(thread.join("comm")).map(|name| name.trim().to_string()).unwrap_or_default();
         let name = named();
-        if !["siglake-http", "siglake-long", "tokio-rt-worker"].contains(&name.as_str()) {
+        if !kinds.contains(&name.as_str()) {
             continue;
         }
         // The call it waits in, its arguments, and its stack's end; or that
@@ -447,7 +462,7 @@ fn every_thread_that_reads_a_question_has_the_stack_for_it() {
             }
             at
         });
-        // A thread that has only begun has the name of the one that began it.
+        // One that has only begun may have taken its own name since.
         if named() != name {
             continue;
         }
@@ -461,7 +476,7 @@ fn every_thread_that_reads_a_question_has_the_stack_for_it() {
         assert!(mapped.unwrap() >= 60 << 20, "{name} has {} KiB", mapped.unwrap() >> 10);
         seen.insert(name);
     }
-    assert_eq!(seen.iter().map(String::as_str).collect::<Vec<_>>(), ["siglake-http", "siglake-long", "tokio-rt-worker"]);
+    assert_eq!(seen.iter().map(String::as_str).collect::<Vec<_>>(), kinds);
 }
 
 /// An answer sent whole is held whole, so one that is too long is refused
@@ -596,9 +611,16 @@ fn questions_whose_plans_have_no_end_keep_no_other_from_its_answer_and_the_reade
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!((status(&get("/healthz")), status(&get("/readyz"))), ("503", "503"));
+    // The reader counts them and then says so: one that is ended between the two
+    // has not said it.
+    let of_them = |line: &String| line.contains("whose asker is gone is still at work");
+    while !reader.said.lock().unwrap().iter().any(of_them) {
+        assert!(began.elapsed() < Duration::from_secs(20), "{:#?}", reader.said.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+    }
     // The log says how long the first of them is, and nothing that it asked.
     let said = reader.ended();
-    let of_them: Vec<&String> = said.iter().filter(|line| line.contains("whose asker is gone is still at work")).collect();
+    let of_them: Vec<&String> = said.iter().filter(|line| of_them(line)).collect();
     assert!(of_them.len() == 1 && of_them[0].contains(&format!("{} bytes, sha256 ", endless.len())), "{said:#?}");
     assert!(!said.iter().any(|line| line.contains("varchar")), "{said:#?}");
 }
@@ -615,6 +637,17 @@ fn processor_seconds(pid: u32) -> Option<f64> {
     let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
     let hundredths = |field: usize| fields.get(field)?.parse::<f64>().ok();
     Some((hundredths(11)? + hundredths(12)?) / 100.0)
+}
+
+/// Whether a thread named `name` of the process `pid` has work: Linux says of
+/// each thread, in `/proc/<pid>/task/<thread>/stat`, that it runs (`R`), and
+/// says the same of one that would and waits for a processor, however long
+/// others have them all. One that has nothing to do sleeps (`S`).
+fn has_work(pid: u32, name: &str) -> bool {
+    let threads = std::fs::read_dir(format!("/proc/{pid}/task")).expect("the reader's threads");
+    let stats = threads.filter_map(|thread| std::fs::read_to_string(thread.ok()?.path().join("stat")).ok());
+    // The name stands in brackets, and what the thread is at after it.
+    stats.filter(|stat| stat.contains(&format!(" ({name}) R "))).count() > 0
 }
 
 /// A reader with no descriptor left cannot take the next connection.
@@ -751,13 +784,19 @@ fn a_reader_told_to_end_does_not_wait_for_a_long_questions_thread_at_work() {
     assert_eq!(status(&reply), "504", "{reply}");
     let told = asked(reader.at, "GET /metrics HTTP/1.1", &[host.as_str()], "");
     assert!(told.contains("siglake_query_long_questions{by=\"rows\"} 1\n"), "{told}");
-    // Its thread is at work still.
+    // Its thread is at work still, on a machine that has a processor for it
+    // and on one that has not: a step that is over leaves it asleep. It is at
+    // the last look as well, or the reader would have nothing to wait for.
     let pid = reader.child.as_ref().unwrap().id();
     if cfg!(target_os = "linux") {
-        let before = processor_seconds(pid).expect("the reader's processor time");
-        std::thread::sleep(Duration::from_millis(500));
-        let had = processor_seconds(pid).expect("the reader's processor time") - before;
-        assert!(had > 0.2, "the reader had {had:.2} s of a processor in half a second: the question's step is over");
+        let looks: Vec<bool> = (0..25)
+            .map(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                has_work(pid, "siglake-long")
+            })
+            .collect();
+        let at_work = looks.iter().filter(|at_work| **at_work).count();
+        assert!(at_work > looks.len() / 2 && looks[looks.len() - 1], "a thread of the long questions had work at {at_work} of these looks in half a second: the question's step is over: {looks:?}");
     }
     let asked = Instant::now();
     assert!(Command::new("kill").arg("-TERM").arg(pid.to_string()).status().unwrap().success());

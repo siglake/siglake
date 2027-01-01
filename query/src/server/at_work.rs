@@ -81,6 +81,10 @@ impl Threads {
 struct Lot {
     state: Mutex<Sleeping>,
     wake: Condvar,
+    /// For tests: so many of the next to come here find that another thread has
+    /// come for what they run ([`AtWork::sleeps_on`]).
+    #[cfg(test)]
+    late: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -118,6 +122,42 @@ impl Lot {
         self.state().over = true;
         self.wake.notify_all();
     }
+
+    /// Where a test has this thread late: until another runs its worker, and with it
+    /// what is begun here, on a runtime of one worker.
+    #[cfg(test)]
+    fn is_late(&self) {
+        if self.late.try_update(SeqCst, SeqCst, |late| late.checked_sub(1)).is_ok() {
+            let (ran, runs) = std::sync::mpsc::channel();
+            tokio::spawn(async move { ran.send(()) });
+            runs.recv_timeout(Duration::from_secs(10)).expect("no other thread runs the worker");
+        }
+    }
+}
+
+/// Whether this thread, which is in a turn of a task, has its worker still, and no
+/// other thread runs it. The runtime does not say. But what gives way it keeps with
+/// the worker, to be woken when that has nothing else to do; and where the thread
+/// has none, it wakes it at once.
+///
+/// That is how tokio 1.54.1 is made inside, and none of its documents promises it:
+/// `yield_now` gives its waker to `Context::defer` (`scheduler/multi_thread/worker.rs`),
+/// which wakes it there and then if the thread's `core` is gone, and puts it by if it
+/// is there. A later one that put it by in both cases would have a thread sleep in the
+/// place of another; one that woke it in both would have none sleep at all. The test
+/// `a_thread_that_another_has_come_for_the_worker_of_does_not_sleep_in_its_place`
+/// fails either way, and where `block_in_place` no longer hands the worker on.
+fn has_its_worker() -> bool {
+    struct Woken(AtomicBool);
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, SeqCst);
+        }
+    }
+    let woken = Arc::new(Woken(AtomicBool::new(false)));
+    let mut gives_way = std::pin::pin!(tokio::task::yield_now());
+    let _ = std::future::Future::poll(gives_way.as_mut(), &mut std::task::Context::from_waker(&woken.clone().into()));
+    !woken.0.load(SeqCst)
 }
 
 /// A question as this knows it: what is told of it if it is left at work.
@@ -261,10 +301,27 @@ impl AtWork {
     /// sleep stood still for as long as that slept. So what the thread keeps is
     /// handed on first, as `block_in_place` does for whoever is to block, and
     /// another is woken to come for it.
+    ///
+    /// That hands on the runtime's worker whole, and a thread begun for it comes to
+    /// run it: mostly this one is back before that has begun, and has it again.
+    /// Where it is late, the other runs the worker from then on, and this thread is
+    /// none of the runtime's any more. It is not to sleep then: one more would be
+    /// awake than is told, with the number of a worker that is at work, which a
+    /// second might sleep with as well; and the first of the two to wake took both
+    /// off the list. So the task waits a moment, and tries it where it is run next.
     fn sleeps_on(self: &Arc<Self>, questions: &Handle) {
         let this = self.clone();
         questions.spawn(async move {
-            tokio::task::block_in_place(|| {});
+            loop {
+                tokio::task::block_in_place(|| {
+                    #[cfg(test)]
+                    this.lot.is_late();
+                });
+                if has_its_worker() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
             // The second has the first go where the others look, which wakes one.
             tokio::spawn(async {});
             tokio::spawn(async {});
@@ -574,6 +631,45 @@ mod tests {
             crate::joined::end(runtime, Duration::from_secs(2));
             assert_eq!(stands, None, "one of {tasks} stood still while a thread slept, in that round");
         }
+    }
+
+    /// A thread that is to sleep, and for whose worker another came as it handed on
+    /// what that keeps, is not taken for one that sleeps: the worker goes on.
+    #[test]
+    fn a_thread_that_another_has_come_for_the_worker_of_does_not_sleep_in_its_place() {
+        // However this ends: a thread that sleeps holds the end of the runtime.
+        struct Over(Arc<AtWork>);
+        impl Drop for Over {
+            fn drop(&mut self) {
+                self.0.lot.over();
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let at_work = Arc::new(AtWork::default());
+        let over = Over(at_work.clone());
+        let within = |what: &str, holds: &dyn Fn() -> bool| {
+            let began = Instant::now();
+            while !holds() {
+                assert!(began.elapsed() < Duration::from_secs(10), "{what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let asleep = || at_work.lot.state().threads.clone();
+        for late in [0, 1, 3] {
+            at_work.lot.late.store(late, SeqCst);
+            at_work.sleeps_on(runtime.handle());
+            within("no thread sleeps", &|| asleep() == [0]);
+            // It is the only worker there is, so nothing runs while it sleeps.
+            let ran = Arc::new(AtomicBool::new(false));
+            let runs = ran.clone();
+            runtime.spawn(async move { runs.store(true, SeqCst) });
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!ran.load(SeqCst), "the worker whose thread sleeps is at work, with {late} late");
+            at_work.lot.let_in(1);
+            within("what waited is not run", &|| ran.load(SeqCst) && asleep().is_empty());
+        }
+        drop(over);
+        crate::joined::end(runtime, Duration::from_secs(2));
     }
 
     #[test]

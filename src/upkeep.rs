@@ -60,7 +60,7 @@ use object_store::ObjectStoreExt;
 use serde::Serialize;
 
 use crate::batch::{Partition, Shape};
-use crate::iceberg::{self, LiveFile, ManifestRef, ManifestsRead, RefKind, Table, TableOptions, VersionRefs};
+use crate::iceberg::{self, Line, LiveFile, ManifestRef, ManifestsRead, RefKind, Table, TableOptions, VersionRefs};
 use crate::merge::Commit;
 use crate::metrics::{unix_ms, Metrics};
 use crate::sink::{SinkSpec, Store};
@@ -77,6 +77,9 @@ pub struct UpkeepConfig {
     /// How long the table keeps a row, by the row's own time. `None`: until
     /// told otherwise.
     pub retention: Option<Duration>,
+    /// Delete the files of another table that lie at the table's place too
+    /// ([`iceberg::AnothersFiles`]): by hand alone.
+    pub anothers: bool,
 }
 
 /// What a table let go of for being past its retention, or with `dry_run`
@@ -226,6 +229,10 @@ pub struct Report {
     /// newest names, or that are of another size than it says: left.
     #[serde(skip_serializing_if = "iceberg::is_zero")]
     pub files_in_doubt: u64,
+    /// Versions retired whose manifest list was not in the store, see
+    /// [`retire`]. They are among `versions_retired`.
+    #[serde(skip_serializing_if = "iceberg::is_zero")]
+    pub versions_without_a_list: u64,
 }
 
 fn how_many<S: serde::Serializer>(versions: &BTreeSet<u64>, to: S) -> std::result::Result<S::Ok, S::Error> {
@@ -324,6 +331,20 @@ impl Held {
         }
         Ok(true)
     }
+
+    /// Whether the manifest list of `version` is not in the store: the
+    /// listing has it not, and asked for it by its name the store says that
+    /// nothing is there. Any other answer is an error: a store that does not
+    /// give it out, or does not answer, has not said that. A list that is in
+    /// the listing is not asked for.
+    async fn lacks_its_list(&self, store: &Store, version: &VersionRefs) -> Result<bool> {
+        let Some(list) = version.manifest_list.as_ref().filter(|list| !self.others.contains_key(*list) && !self.live.contains(*list)) else { return Ok(false) };
+        match store.store.head(&store.key(list)).await {
+            Ok(_) => Ok(false),
+            Err(object_store::Error::NotFound { .. }) => Ok(true),
+            Err(err) => Err(err.into()),
+        }
+    }
 }
 
 /// Whether another keeper is taking `version` out of the store: it deletes
@@ -385,22 +406,33 @@ async fn named_by(store: &Store, shape: Shape, version: &VersionRefs, which: imp
 /// in an hour cut short so.
 const DELETE_WAITS: [Duration; 4] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(8)];
 
+/// How many objects are deleted before the catalog is asked again whether it
+/// still names the look's line of versions: as many as one request to S3.
+const DELETE_AT_ONCE: usize = 1_000;
+
 /// Delete objects by their paths relative to the table. One that is already
-/// gone counts as deleted. Returns how many could not be deleted.
-async fn delete(store: &Store, paths: Vec<String>) -> u64 {
-    delete_waiting(store, paths, &DELETE_WAITS).await
+/// gone counts as deleted. Returns how many could not be deleted, and an error
+/// where the catalog has come to name another line of versions than `line`:
+/// what this had still to delete is then left.
+async fn delete(store: &Store, line: &mut Line, paths: Vec<String>) -> Result<u64> {
+    let mut failed = 0;
+    for paths in paths.chunks(DELETE_AT_ONCE) {
+        failed += delete_waiting(store, line, paths.to_vec(), &DELETE_WAITS).await?;
+    }
+    Ok(failed)
 }
 
 /// [`delete`], asked again after each of `waits` while any is refused: for
 /// all that the store has not said are deleted, since a refusal does not
 /// always say of which, and one that is gone counts as deleted.
-pub(crate) async fn delete_waiting(store: &Store, paths: Vec<String>, waits: &[Duration]) -> u64 {
+pub(crate) async fn delete_waiting(store: &Store, line: &mut Line, paths: Vec<String>, waits: &[Duration]) -> Result<u64> {
     if paths.is_empty() {
-        return 0;
+        return Ok(0);
     }
     let mut keys: Vec<object_store::path::Path> = paths.iter().map(|path| store.key(path)).collect();
     let mut waits = waits.iter();
     loop {
+        line.goes_on(store).await?;
         let mut results = store.store.delete_stream(stream::iter(keys.clone().into_iter().map(Ok)).boxed());
         let (mut failed, mut last) = (0, None);
         // What the store says it deleted, and where it says nothing was:
@@ -418,13 +450,13 @@ pub(crate) async fn delete_waiting(store: &Store, paths: Vec<String>, waits: &[D
                 }
             }
         }
-        let Some(err) = last else { return 0 };
+        let Some(err) = last else { return Ok(0) };
         keys.retain(|key| !deleted.contains(key) && !absent.iter().any(|path| path.strip_suffix(key.as_ref()).is_some_and(|before| before.is_empty() || before.ends_with('/'))));
         match waits.next() {
             Some(wait) => tokio::time::sleep(*wait).await,
             None => {
                 eprintln!("upkeep: a delete failed: {err:#}");
-                return failed;
+                return Ok(failed);
             }
         }
     }
@@ -454,15 +486,34 @@ fn named(newest: &VersionRefs, cutoff_ms: i64, assume_expired: bool) -> HashSet<
 /// the retiring would end at the gap every time, and no version of the
 /// table would be retired again. So is one that has no gap above it and is
 /// not the version the next was made from.
+///
+/// In a table kept in a catalog an old version may have no manifest list:
+/// releases up to 1.0.4 deleted it where the writer of a merge, a drop or a
+/// gathering took its own commit for another's. Such a version is gone past:
+/// once the time of the next that has its list has come, its metadata goes
+/// and that of the version before it, and nothing that either named. What
+/// the version without a list named is not known, so what the one before it
+/// named may be its own too: what no later version names of both is found by
+/// the look for files no version names. That the table may still name its
+/// snapshot holds nothing up, since nobody can read that.
+///
+/// Not so one that put rows in. The writer of those had no log, or was of
+/// 1.0.0 or 1.0.1, which knew a commit by its snapshot alone, and put the
+/// same files in the table a second time, which may have left it in between
+/// and be named again by a version that is kept. Nor the newest, by which
+/// all else is held.
 pub async fn retire(store: &Store, shape: Shape, keep: Duration, dry_run: bool, report: &mut Report) -> Result<()> {
-    retire_by(store, shape, keep, dry_run, report, &mut None).await
+    retire_by(store, shape, keep, dry_run, report, &mut None, &mut Line::begun(store).await?).await
 }
 
 /// [`retire`], with what the table's newest version was found to name left
 /// in `held` when that had to be asked.
-async fn retire_by(store: &Store, shape: Shape, keep: Duration, dry_run: bool, report: &mut Report, held: &mut Option<Held>) -> Result<()> {
+async fn retire_by(store: &Store, shape: Shape, keep: Duration, dry_run: bool, report: &mut Report, held: &mut Option<Held>, line: &mut Line) -> Result<()> {
     let versions = iceberg::versions_to_the_newest(store).await?;
-    let (Some(&oldest), Some(&newest)) = (versions.first(), versions.last()) else { return Ok(()) };
+    let (Some(&oldest), Some(&newest)) = (versions.first(), versions.last()) else {
+        // A catalog that has the table no longer. In its own directory a table has gone with its files.
+        return if store.pointer.is_some() { Err(iceberg::no_table_at(store).await) } else { Ok(()) };
+    };
     (report.oldest_version, report.newest_version) = (oldest, newest);
     let apart = if store.pointer.is_none() { iceberg::versions_apart(&versions) } else { 0 };
     report.versions_apart = apart as u64;
@@ -478,8 +529,11 @@ async fn retire_by(store: &Store, shape: Shape, keep: Duration, dry_run: bool, r
     let named = named(&current, cutoff_ms, dry_run);
     let mut read = ManifestsRead::default();
     let Some(mut this) = read_version(store, shape, oldest, &mut read, report).await? else { return Ok(()) };
-    for version in oldest..newest {
-        let Some(next) = read_version(store, shape, version + 1, &mut read, report).await? else { break };
+    // The versions between `this` and the next that have no manifest list.
+    let mut unlisted: Vec<VersionRefs> = Vec::new();
+    for before in oldest..newest {
+        let Some(next) = read_version(store, shape, before + 1, &mut read, report).await? else { break };
+        let version = this.version;
         // The next version says when the one it was made from was written
         // ([`VersionRefs::made_from_ms`]). One at this name that says another
         // time is not that one: it was put at a freed name right under the
@@ -494,30 +548,45 @@ async fn retire_by(store: &Store, shape: Shape, keep: Duration, dry_run: bool, r
             this = next;
             continue;
         }
-        // `this` was superseded when `next` was written.
+        // `this` was superseded when `next` was written, or before.
         if next.written_ms >= cutoff_ms {
             break;
         }
         if this.snapshot_id != next.snapshot_id && named.contains(&this.snapshot_id) {
             break;
         }
-        // What the next version has in gathered manifests this one has
-        // not: a file this version names by itself may be listed there
-        // now, and a gathered manifest written again lists what it kept.
-        let Some(moved) = named_by(store, shape, &next, |manifest| !this.gathers(manifest)).await? else { break };
         if held.is_none() {
             *held = Held::of(store, shape, newest, &mut read.clone(), report).await?;
         }
         let Some(held) = held.as_mut() else { break };
+        // The newest version has its list, or `held` were not.
+        if store.pointer.is_some() && held.lacks_its_list(store, &next).await? {
+            if retired_meanwhile(store, next.version).await? {
+                break;
+            }
+            if !next.exchanged {
+                bail!("version {} of {} names objects that are not in the store, its manifest list among them, and is not gone past: it added {} rows, and their writer may have put the same files in the table a second time since", next.version, store.url, next.added_rows);
+            }
+            unlisted.push(next);
+            continue;
+        }
+        // What the next version has in gathered manifests this one has
+        // not: a file this version names by itself may be listed there
+        // now, and a gathered manifest written again lists what it kept.
+        let Some(moved) = named_by(store, shape, &next, |manifest| !this.gathers(manifest)).await? else { break };
         if !held.bears_out(store, &next, &moved).await? {
             break;
         }
         // And what this version has in gathered manifests the next has
         // not. One that is gone already, as after a look that was cut
         // short, leaves its files to the look for files no version names.
-        let mut named: Vec<(String, RefKind, u64)> = this.objects.iter().map(|(path, (kind, size))| (path.clone(), *kind, *size)).collect();
-        for manifest in this.gathered.iter().filter(|manifest| !next.gathers(&manifest.path)) {
-            named.extend(iceberg::gathered_refs(store, shape, manifest).await?.unwrap_or_default());
+        // Nothing of either where one without a list was gone past.
+        let mut named: Vec<(String, RefKind, u64)> = Vec::new();
+        if unlisted.is_empty() {
+            named.extend(this.objects.iter().map(|(path, (kind, size))| (path.clone(), *kind, *size)));
+            for manifest in this.gathered.iter().filter(|manifest| !next.gathers(&manifest.path)) {
+                named.extend(iceberg::gathered_refs(store, shape, manifest).await?.unwrap_or_default());
+            }
         }
         let mut gone = Vec::new();
         for (path, kind, size) in named {
@@ -545,31 +614,48 @@ async fn retire_by(store: &Store, shape: Shape, keep: Duration, dry_run: bool, r
             for path in &gone {
                 held.others.remove(path);
             }
-            let failed = delete(store, gone).await;
+            let failed = delete(store, line, gone).await?;
             if failed > 0 {
                 report.failed_deletes += failed;
                 bail!("{failed} objects of version {version} of {} could not be deleted", store.url);
             }
-            // The version's own two objects last, and its metadata before
-            // its file list: cut short before here, the next run finds the
-            // version whole; cut short between the two, it finds no version.
-            let (metadata, file_list) = iceberg::version_objects(store, version);
-            for path in [&metadata, &file_list] {
-                held.others.remove(path);
-            }
-            let failed = delete(store, vec![metadata]).await + delete(store, vec![file_list]).await;
-            if failed > 0 {
-                report.failed_deletes += failed;
-                bail!("version {version} of {} could not be deleted", store.url);
-            }
         }
-        report.metadata_files += 2;
-        report.versions_retired += 1;
+        // Those gone past before the version itself, and from the last of
+        // them down: a version whose next is gone is none of the table's, so
+        // that, cut short, the next run finds none without a list to begin at.
+        for old in unlisted.drain(..).rev() {
+            let is = if dry_run { "would be" } else { "is" };
+            eprintln!("upkeep: version {} of {} has no manifest list in the store: its metadata {is} taken away and that of version {version}, and nothing that either named {is} deleted with them", old.version, store.url);
+            take_away(store, old.version, dry_run, held, line, report).await?;
+            report.versions_without_a_list += 1;
+        }
+        take_away(store, version, dry_run, held, line, report).await?;
         this = next;
     }
     if report.versions_retired > 0 && !dry_run {
         iceberg::raise_hint(store, this.version).await?;
     }
+    Ok(())
+}
+
+/// Delete what is a version's own, after what it named: its metadata before
+/// its file list. Cut short before here, the next run finds the version
+/// whole; cut short between the two, it finds no version.
+async fn take_away(store: &Store, version: u64, dry_run: bool, held: &mut Held, line: &mut Line, report: &mut Report) -> Result<()> {
+    if !dry_run {
+        let (metadata, file_list) = iceberg::version_objects(store, version);
+        for path in [&metadata, &file_list] {
+            held.others.remove(path);
+        }
+        // The list goes with the metadata: the catalog was asked just before.
+        let failed = delete(store, line, vec![metadata]).await? + delete(store, &mut Line::default(), vec![file_list]).await?;
+        if failed > 0 {
+            report.failed_deletes += failed;
+            bail!("version {version} of {} could not be deleted", store.url);
+        }
+    }
+    report.metadata_files += 2;
+    report.versions_retired += 1;
     Ok(())
 }
 
@@ -609,13 +695,19 @@ fn orphan(path: &str, oldest: u64) -> Option<bool> {
 /// version bears the time of its writer's clock: one dated ahead of this
 /// machine's would put the line past files stored a moment ago, which
 /// still wait for their commit.
+///
+/// Another table's files are named by no version either. Where they lie at the
+/// place of a table of a catalog, and nobody has said that it was to be made
+/// over them, nothing is deleted, and that is the error. And so where the
+/// catalog comes to name another line of versions while the look is under way.
 pub async fn sweep(store: &Store, shape: Shape, older: Duration, dry_run: bool, report: &mut Report) -> Result<()> {
-    sweep_by(store, shape, older, dry_run, report, None).await
+    sweep_by(store, shape, older, false, dry_run, report, None, &mut Line::begun(store).await?).await
 }
 
 /// [`sweep`], by what the retiring before it found of the newest version
 /// and the store, if it had to ask.
-async fn sweep_by(store: &Store, shape: Shape, older: Duration, dry_run: bool, report: &mut Report, held: Option<Held>) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+async fn sweep_by(store: &Store, shape: Shape, older: Duration, anothers: bool, dry_run: bool, report: &mut Report, held: Option<Held>, line: &mut Line) -> Result<()> {
     let versions = iceberg::versions_to_the_newest(store).await?;
     let (Some(&oldest), Some(&newest)) = (versions.first(), versions.last()) else { return Ok(()) };
     let mut read = ManifestsRead::default();
@@ -640,22 +732,40 @@ async fn sweep_by(store: &Store, shape: Shape, older: Duration, dry_run: bool, r
         kept.extend(refs.objects.into_keys().chain(through.into_keys()));
     }
     let horizon_ms = horizon_ms - older.as_millis() as i64;
-    let mut gone = Vec::new();
+    let (mut gone, mut bytes, mut unnamed, mut later) = (Vec::new(), 0, Vec::new(), HashMap::new());
+    let own: HashSet<String> = versions.iter().map(|version| iceberg::version_objects(store, *version).0).collect();
     for (path, (size, stored_ms)) in held.others {
+        if path.ends_with(".metadata.json") && !own.contains(&path) {
+            unnamed.push(path.clone());
+        }
         if stored_ms >= horizon_ms || kept.contains(&path) {
             continue;
         }
         match orphan(&path, oldest) {
             Some(true) => {
-                (report.orphans, report.orphan_bytes) = (report.orphans + 1, report.orphan_bytes + size);
+                bytes += size;
                 gone.push(path);
             }
-            Some(false) => {}
+            Some(false) => {
+                later.insert(path, size);
+            }
             None => report.unknown += 1,
         }
     }
+    if anothers {
+        // Last, so that a look that is cut off leaves what says whose the files are.
+        for path in iceberg::anothers_versions(store, unnamed.into_iter().filter(|path| later.contains_key(path)).collect()).await? {
+            bytes += later[&path];
+            gone.push(path);
+        }
+    } else if !gone.is_empty() {
+        if let Some(other) = iceberg::anothers_files(store, unnamed).await? {
+            return Err(other.into());
+        }
+    }
+    (report.orphans, report.orphan_bytes) = (report.orphans + gone.len() as u64, report.orphan_bytes + bytes);
     if !dry_run {
-        report.failed_deletes += delete(store, gone).await;
+        report.failed_deletes += delete(store, line, gone).await?;
     }
     Ok(())
 }
@@ -663,8 +773,9 @@ async fn sweep_by(store: &Store, shape: Shape, older: Duration, dry_run: bool, r
 /// One look over the store: retire old versions, then look for files no
 /// version names when the configuration says to and no version lies apart.
 pub async fn run(store: &Store, shape: Shape, cfg: &UpkeepConfig, dry_run: bool, report: &mut Report) -> Result<()> {
-    let mut held = None;
-    retire_by(store, shape, cfg.keep, dry_run, report, &mut held).await?;
+    let (mut held, mut line) = (None, Line::begun(store).await?);
+    iceberg::not_set_back(store).await?;
+    retire_by(store, shape, cfg.keep, dry_run, report, &mut held, &mut line).await?;
     // The look keeps what the oldest version and the newest name. A version
     // apart names files of its own, which its writer may be about to commit
     // once more, and only the lowest such is the oldest: none is looked for.
@@ -672,7 +783,7 @@ pub async fn run(store: &Store, shape: Shape, cfg: &UpkeepConfig, dry_run: bool,
         report.orphans_not_looked_for = true;
         eprintln!("upkeep: files no version names are not looked for in {} while versions lie apart in it", store.url);
     } else if let Some(older) = cfg.orphans_after {
-        sweep_by(store, shape, older, dry_run, report, held).await?;
+        sweep_by(store, shape, older, cfg.anothers, dry_run, report, held, &mut line).await?;
     }
     Ok(())
 }
@@ -690,6 +801,7 @@ pub async fn run_counted(store: &Store, shape: Shape, cfg: &UpkeepConfig, metric
         }
     };
     metrics.upkeep_versions.fetch_add(report.versions_retired, Relaxed);
+    metrics.upkeep_versions_without_a_list.fetch_add(report.versions_without_a_list, Relaxed);
     // As of this look of a table kept by its own directory, where it came
     // to list the table's versions.
     if store.pointer.is_none() && report.newest_version > 0 {
@@ -721,9 +833,19 @@ pub struct UpkeepArgs {
     #[arg(long, default_value_t = 1920.0)]
     pub keep_secs: f64,
     /// Also delete files no version names, once they are this many seconds
-    /// older than the oldest version kept. Not given: they are left.
+    /// older than the oldest version kept. Not given: they are left. Zero
+    /// asks for no such age and deletes them, where --upkeep-orphan-secs 0
+    /// of a server or a compactor leaves them.
     #[arg(long)]
     pub orphan_secs: Option<f64>,
+    /// With --orphan-secs, the files of another table too that lie at the
+    /// table's place, which are left without this: of one that the table was
+    /// made over by a release before 1.0.5, because the catalog had lost it,
+    /// or of the one that was made over the table before it was had back.
+    /// Its rows are gone with them. Run it again a day later, for the files
+    /// that were younger than that.
+    #[arg(long, requires = "orphan_secs")]
+    pub of_another_table: bool,
     /// First take out of the table the commits whose rows are all older
     /// than this many seconds. Not given: every row is kept.
     #[arg(long)]
@@ -741,7 +863,7 @@ pub fn run_upkeep(args: UpkeepArgs) -> Result<()> {
     let report = tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(crate::sink::settling(async {
         let started = Instant::now();
         let options = TableOptions { shape: args.shape, partition: args.partition, ..Default::default() };
-        let Some(mut table) = Table::open(store.clone(), options).await? else { bail!("there is no table at {}", store.url) };
+        let Some(mut table) = Table::open(store.clone(), options).await? else { return Err(iceberg::no_table_at(&store).await) };
         let keep = Duration::from_secs_f64(args.keep_secs);
         // Rows past the table's retention leave it first.
         let dropped = match args.retention_secs {
@@ -758,7 +880,7 @@ pub fn run_upkeep(args: UpkeepArgs) -> Result<()> {
             true => false,
             false => table.republish().await?,
         };
-        let cfg = UpkeepConfig { keep, interval: Duration::ZERO, orphans_after: args.orphan_secs.map(Duration::from_secs_f64), retention: None };
+        let cfg = UpkeepConfig { keep, interval: Duration::ZERO, orphans_after: args.orphan_secs.map(Duration::from_secs_f64), retention: None, anothers: args.of_another_table };
         let mut report = Report::default();
         let outcome = run(&store, args.shape, &cfg, args.dry_run, &mut report).await;
         let mut json = serde_json::to_value(&report)?;
@@ -817,6 +939,318 @@ mod tests {
         names
     }
 
+    /// Upkeep deletes nothing at the place of a table that its catalog does
+    /// not have: that is the error of the look. Nor does it delete another
+    /// table's files that a table was made anew over, by a release that did
+    /// so of itself: the look says which version of that one is there, and
+    /// how it is had back or let go of. So it is with the first one had back
+    /// and the files of the one that was made anew, with what is said true of
+    /// both. By hand they are deleted where somebody says so, and by any look
+    /// where the table was made over them because somebody said so.
+    #[tokio::test(flavor = "current_thread")]
+    async fn upkeep_leaves_the_files_of_a_table_that_its_catalog_has_lost() {
+        use crate::iceberg::tests::{all_under, made_anew_by_an_older_release, of_three_commits, there};
+        let all = |anothers| UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None, anothers };
+        for (told, by_hand) in [(false, false), (false, true), (true, false)] {
+            let (dir, store, catalog, name, _) = of_three_commits().await;
+            let at = catalog.current(&name).await.unwrap().unwrap();
+            assert!(catalog.forget(&name).await.unwrap());
+            let metrics = Metrics::default();
+            let before = all_under(&dir);
+            run_counted(&store, Shape::Otel, &all(false), &metrics).await;
+            assert_eq!((metrics.upkeep_runs.load(Relaxed), metrics.upkeep_failures.load(Relaxed)), (0, 1));
+            let said = format!("{:#}", run(&store, Shape::Otel, &all(false), false, &mut Report::default()).await.unwrap_err());
+            assert!(said.contains(&format!("has no table {name}, and the files of one lie at {}", store.url)), "{said}");
+            // Nor is it a good end where the table goes from its catalog right after the look's first question.
+            catalog.lag(1, &at);
+            let gone = format!("{:#}", retire(&store, Shape::Otel, Duration::ZERO, false, &mut Report::default()).await.unwrap_err());
+            assert!(gone.contains(&format!("has no table {name}, and the files of one lie at {}", store.url)), "{gone}");
+            assert!(all_under(&dir) == before);
+
+            match told {
+                true => drop(Table::open_or_create(store.clone(), TableOptions { over_old: true, ..TableOptions::default() }).await.unwrap()),
+                false => made_anew_by_an_older_release(&dir, &store).await,
+            }
+            let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+            table.append(&[there(&store, "new", 2).await], None).await.unwrap();
+            let before = all_under(&dir);
+            std::thread::sleep(Duration::from_millis(5));
+            let olds = || ["f1", "f2", "f3"].iter().filter(|file| dir.join(format!("data/{file}.parquet")).exists()).count();
+            if !told {
+                // The table's own versions that are past go as ever, and nothing else.
+                let mut report = Report::default();
+                let said = format!("{:#}", run(&store, Shape::Otel, &all(false), false, &mut report).await.unwrap_err());
+                says_both(&said, &store.url, &name, 4, 150, &at);
+                assert_eq!((report.orphans, report.orphan_bytes, report.versions_retired, olds()), (0, 0, 1, 3), "{report:?}");
+                let after = all_under(&dir);
+                let gone: Vec<_> = before.keys().filter(|file| !after.contains_key(*file)).collect();
+                assert_eq!(gone.len(), 2, "the first version of the new table and its list: {gone:?}");
+            }
+            if told || by_hand {
+                let mut report = Report::default();
+                run(&store, Shape::Otel, &all(by_hand), false, &mut report).await.unwrap();
+                assert!(report.orphans >= 3 && olds() == 0, "{report:?}");
+                // What is left of the other is no table, and no more is what a node leaves that made this one at the
+                // same time and was the later: the looks after this one have nothing to hold back for.
+                let now = catalog.current(&name).await.unwrap().unwrap();
+                let mut first: serde_json::Value = serde_json::from_slice(&std::fs::read(now.strip_prefix("file://").unwrap()).unwrap()).unwrap();
+                (first["table-uuid"], first["snapshots"], first["current-snapshot-id"]) = (serde_json::json!("2cd22b57-5127-4198-92ba-e4e67c79821b"), serde_json::json!([]), serde_json::json!(-1));
+                first["properties"].as_object_mut().unwrap().retain(|property, _| property != iceberg::MADE_OVER_PROPERTY);
+                std::fs::write(dir.join(crate::catalog::metadata_name(1)), first.to_string()).unwrap();
+                let left = std::fs::File::create(dir.join("data/no-versions.parquet")).unwrap();
+                left.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+                run(&store, Shape::Otel, &all(false), false, &mut Report::default()).await.unwrap();
+                assert!(!dir.join("data/no-versions.parquet").exists() && dir.join("data/new.parquet").exists());
+            } else {
+                // Gone back to, the table is whole, and the looks are good ones until something is due.
+                let anew = catalog.current(&name).await.unwrap().unwrap();
+                let said = crate::catalog::point(&catalog, &name, &at, "us-west-2").await.unwrap();
+                assert_eq!((&said["rows"], &said["version_before"]), (&serde_json::json!(150), &serde_json::json!(2)));
+                run(&store, Shape::Otel, &UpkeepConfig { orphans_after: Some(Duration::from_secs(3600)), ..all(false) }, false, &mut Report::default()).await.unwrap();
+                let rows = async || iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().rows;
+                assert_eq!((olds(), rows().await), (3, 150));
+                // The one made anew is the other now, and is let go of.
+                let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+                table.append(&[there(&store, "f4", 1).await], None).await.unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+                // What the versions before it have is due once no version is kept that is older than the other's files.
+                table.expire(unix_ms() as i64).await.unwrap().unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+                let said = format!("{:#}", run(&store, Shape::Otel, &all(false), false, &mut Report::default()).await.unwrap_err());
+                says_both(&said, &store.url, &name, 2, 20, &anew);
+                assert!(dir.join("data/new.parquet").exists());
+                run(&store, Shape::Otel, &all(true), false, &mut Report::default()).await.unwrap();
+                assert!(!dir.join("data/new.parquet").exists());
+                run(&store, Shape::Otel, &all(false), false, &mut Report::default()).await.unwrap();
+                assert_eq!((olds(), rows().await), (3, 160));
+            }
+            assert!(catalog.forget(&name).await.unwrap());
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// A look finds what to delete by the version that the catalog named as it
+    /// began. Where the catalog comes to name another line of versions after
+    /// that, nothing is deleted any more, at whichever step the look is: not
+    /// the files of a table that was had back from under one made anew over
+    /// it, nor what an earlier version names that the table was put back to.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_look_deletes_nothing_once_the_catalog_names_another_line_of_versions() {
+        use crate::iceberg::tests::{all_under, named_before, of_three_commits, there};
+        let (dir, store, catalog, name, table) = of_three_commits().await;
+        let (at, older) = (catalog.current(&name).await.unwrap().unwrap(), named_before(&table, 2));
+        // Of commits within one millisecond each is dated one after the last, ahead of the clock: all are past after this.
+        let pause = || std::thread::sleep(Duration::from_millis(100));
+        let rows = async || iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().rows;
+        let said = |now: u64, was: u64| format!("the catalog at {} names version {now} of {name} now, and does not show that it was made from version {was}, by which this look over the store went: nothing more is deleted by it", catalog.place());
+
+        // The look began by the table made anew, which has the old one's files deleted, and the
+        // old one is named again before its first question, its second, and so on to the last, right
+        // before it deletes.
+        assert!(catalog.forget(&name).await.unwrap());
+        pause();
+        drop(Table::open_or_create(store.clone(), TableOptions { over_old: true, ..TableOptions::default() }).await.unwrap());
+        pause();
+        let anew = catalog.current(&name).await.unwrap().unwrap();
+        let orphans = UpkeepConfig { orphans_after: Some(Duration::ZERO), keep: Duration::from_secs(3600), interval: Duration::ZERO, retention: None, anothers: false };
+        let (asked, mut report) = (catalog.asked.load(std::sync::atomic::Ordering::SeqCst), Report::default());
+        run(&store, Shape::Otel, &orphans, true, &mut report).await.unwrap();
+        assert!(report.orphans > 3, "{report:?}");
+        let questions = u32::try_from(catalog.asked.load(std::sync::atomic::Ordering::SeqCst) - asked).unwrap();
+        crate::catalog::point(&catalog, &name, &at, "us-west-2").await.unwrap();
+        let before = all_under(&dir);
+        for early in 1..=questions {
+            catalog.lag(early, &anew);
+            let looked = run(&store, Shape::Otel, &orphans, false, &mut Report::default()).await;
+            catalog.lag(0, "");
+            assert!(all_under(&dir) == before, "after {early} of {questions} questions: {looked:?}");
+            if early == questions {
+                assert_eq!(format!("{:#}", looked.unwrap_err()), said(4, 1));
+            }
+        }
+        assert_eq!(rows().await, 150);
+
+        // Or it was retiring versions: an earlier one is named by then, and next one that was made on that.
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        pause();
+        table.expire(unix_ms() as i64).await.unwrap().unwrap();
+        let at = catalog.current(&name).await.unwrap().unwrap();
+        pause();
+        let mut line = Line::begun(&store).await.unwrap();
+        assert!(catalog.swap(&name, Some(&at), &older).await.unwrap());
+        let look = async |line: &mut Line| {
+            let before = all_under(&dir);
+            let said = format!("{:#}", retire_by(&store, Shape::Otel, Duration::ZERO, false, &mut Report::default(), &mut None, line).await.unwrap_err());
+            assert!(all_under(&dir) == before, "{said}");
+            said
+        };
+        let from_older = || TableOptions { from_older: true, ..TableOptions::default() };
+        let mut second = Table::open_or_create(store.clone(), from_older()).await.unwrap();
+        for n in 0..4 {
+            second.append(&[there(&store, &format!("g{n}"), 1).await], None).await.unwrap();
+        }
+        second.expire(unix_ms() as i64).await.unwrap().unwrap();
+        assert_eq!(second.version(), 7);
+        pause();
+        assert_eq!(look(&mut line).await, said(7, 5));
+        assert!(catalog.forget(&name).await.unwrap());
+        assert!(line.goes_on(&store).await.unwrap_err().to_string().contains(&format!("has no table {name}")));
+
+        // Commits on the look's own line stop none, however many: here more than one version's log names.
+        assert!(catalog.swap(&name, None, &at).await.unwrap());
+        let mut table = Table::open_or_create(store.clone(), from_older()).await.unwrap();
+        for n in 0..45 {
+            table.append(&[there(&store, &format!("h{n}"), 1).await], None).await.unwrap();
+        }
+        line.goes_on(&store).await.unwrap();
+        pause();
+        table.expire(unix_ms() as i64).await.unwrap().unwrap();
+        pause();
+        let mut report = Report::default();
+        retire_by(&store, Shape::Otel, Duration::ZERO, false, &mut report, &mut None, &mut line).await.unwrap();
+        assert_eq!((report.versions_retired, report.newest_version), (50, 51), "{report:?}");
+        assert_eq!(rows().await, 600);
+        assert!(catalog.forget(&name).await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// In a real database, where `SIGLAKE_TEST_CATALOG` names one: another
+    /// session has the catalog's tables locked from the first question of a
+    /// look on, from its second, and so on to the last, right before it
+    /// deletes. The look waits for as long as a statement may and fails: that
+    /// it could not be asked is never taken for the answer that nothing has
+    /// changed. Once the lock is let go of the next deletes what is due.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_look_that_cannot_ask_for_a_lock_deletes_nothing() {
+        use crate::catalog::tests::{drop_database, own_database};
+        use crate::iceberg::tests::{all_under, session, there};
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let own = own_database(url.trim()).await;
+        let catalog = crate::catalog::Catalog::postgres_waiting(&own, Duration::from_millis(500));
+        let name = crate::catalog::TableName { namespace: "tests".into(), table: "locked".into() };
+        let dir = std::env::temp_dir().join(format!("siglake-look-locked-{}", uuid::Uuid::now_v7().simple()));
+        let store = Store::open(&crate::sink::SinkSpec::Local(dir.clone()), "us-west-2").unwrap().unwrap().in_catalog(catalog.clone(), name.clone());
+        // Older than every version of the table, so that it is due.
+        let _nobodys = there(&store, "nobodys", 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        table.append(&[there(&store, "f1", 7).await], None).await.unwrap();
+        let orphans = UpkeepConfig { orphans_after: Some(Duration::ZERO), keep: Duration::from_secs(3600), interval: Duration::ZERO, retention: None, anothers: false };
+        let (at, before) = (catalog.current(&name).await.unwrap().unwrap(), all_under(&dir));
+
+        let holder = session(&own).await;
+        holder.batch_execute("BEGIN; LOCK TABLE iceberg_tables IN ACCESS EXCLUSIVE MODE").await.unwrap();
+        let metrics = Metrics::default();
+        run_counted(&store, Shape::Otel, &orphans, &metrics).await;
+        assert_eq!((metrics.upkeep_runs.load(Relaxed), metrics.upkeep_failures.load(Relaxed)), (0, 1));
+        let mut answered = 0;
+        loop {
+            assert!(all_under(&dir) == before, "after {answered} questions");
+            answered += 1;
+            catalog.lag(answered, &at);
+            let asked = || catalog.asked.load(std::sync::atomic::Ordering::SeqCst);
+            let before = asked();
+            let mut report = Report::default();
+            match run(&store, Shape::Otel, &orphans, false, &mut report).await {
+                Err(err) => assert!(crate::catalog::waited_out(&err), "after {answered} questions: {err:#}"),
+                Ok(()) => {
+                    assert_eq!((asked() - before, report.orphans), (u64::from(answered), 1), "a look that deletes has each of its questions answered");
+                    break;
+                }
+            }
+        }
+        holder.batch_execute("ROLLBACK").await.unwrap();
+        catalog.lag(0, "");
+        assert!(answered >= 3 && !dir.join("data/nobodys.parquet").exists() && dir.join("data/f1.parquet").exists(), "{answered} questions");
+        assert_eq!(iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().rows, 70);
+        drop((table, holder));
+        drop_database(url.trim(), &own).await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// What a look says where two tables' files lie at one place: that one of
+    /// the two was made over the other, and not which, the other's newest
+    /// version, and what is done to keep this one or to have the other back.
+    fn says_both(said: &str, url: &str, name: &crate::catalog::TableName, version: u64, rows: u64, file: &str) {
+        for part in [
+            format!("the files of another table lie at {url} beside those of {name}: one of the two was made over the other, "),
+            format!("The other's newest version is {version}, with {rows} rows. "),
+            format!("If {name} as it is now is the one to keep, let go of the other's files: SIGLAKE_CATALOG_TABLE={name} siglake upkeep --table {url} --orphan-secs 86400 --of-another-table, and again a day later"),
+            format!("If the other is, kill every server and every compactor that writes {name} (SIGKILL"),
+        ] {
+            assert!(said.contains(&part), "{part:?} is not in {said:?}");
+        }
+        assert!(said.ends_with(&format!("siglake catalog point {name} {file}")), "{said}");
+    }
+
+    /// Of another table the version that is said is its newest, however many
+    /// it has: whoever goes back to an older one has the rows committed since
+    /// deleted. Where so many of its newest cannot be read that no more are
+    /// asked for, or the one that is there cannot, its files are left all the
+    /// same, and none is said.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_newest_of_many_versions_of_another_table_is_said() {
+        use crate::iceberg::tests::{made_anew_by_an_older_release, of_three_commits, there};
+        let (dir, store, catalog, name, mut table) = of_three_commits().await;
+        let file = there(&store, "small", 1).await;
+        for n in 5..=70 {
+            table.append(&[crate::iceberg::DataFile { path: file.path.replace("small", &format!("s{n}")), ..file.clone() }], None).await.unwrap();
+        }
+        let at = catalog.current(&name).await.unwrap().unwrap();
+        assert!(catalog.forget(&name).await.unwrap());
+        made_anew_by_an_older_release(&dir, &store).await;
+        let mut anew = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        anew.append(&[there(&store, "new", 2).await], None).await.unwrap();
+        // What a try of the table's own has left is not the other's, though its number is higher.
+        let own = dir.join(crate::catalog::metadata_name(80));
+        std::fs::copy(catalog.current(&name).await.unwrap().unwrap().strip_prefix("file://").unwrap(), &own).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let all = UpkeepConfig { keep: Duration::from_secs(3600), interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None, anothers: false };
+        let look = async |store: &Store| format!("{:#}", run(store, Shape::Otel, &all, false, &mut Report::default()).await.unwrap_err());
+        says_both(&look(&store).await, &store.url, &name, 70, 150 + 66 * 10, &at);
+        std::fs::remove_file(own).unwrap();
+        // And at the start that finds the table gone once more.
+        let anews = catalog.current(&name).await.unwrap().unwrap();
+        assert!(catalog.forget(&name).await.unwrap());
+        let said = format!("{:#}", Table::open_or_create(store.clone(), TableOptions::default()).await.err().unwrap());
+        assert!(said.contains(&format!("The newest version there is 70, with 810 rows. To have that table back, put it into the catalog again: siglake catalog point {name} {at}. ")), "{said}");
+        assert!(catalog.swap(&name, None, &anews).await.unwrap());
+
+        // The lists that its newest seventeen versions name are gone.
+        let lists = |version: u64| {
+            let file = std::fs::read_dir(dir.join("metadata")).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).find(|name| name.starts_with(&format!("{version:05}-"))).unwrap();
+            let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("metadata").join(file)).unwrap()).unwrap();
+            dir.join("metadata").join(doc["snapshots"].as_array().unwrap().last().unwrap()["manifest-list"].as_str().unwrap().rsplit('/').next().unwrap())
+        };
+        for version in 54..=70 {
+            std::fs::remove_file(lists(version)).unwrap();
+        }
+        let said = look(&store).await;
+        assert!(said.contains(" The other's newest versions cannot be read. ") && !said.contains("catalog point"), "{said}");
+        assert!(dir.join("data/f1.parquet").exists());
+        // Let go of by hand it is gone, its versions too, and the looks after that are good ones. What the table itself has
+        // under a later number is left: a commit may be about to name it.
+        let kept = std::fs::read(at.strip_prefix("file://").unwrap()).unwrap();
+        let own = dir.join(crate::catalog::metadata_name(90));
+        std::fs::copy(anews.strip_prefix("file://").unwrap(), &own).unwrap();
+        let long_ago = |file: std::fs::File| file.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        long_ago(std::fs::File::options().append(true).open(own).unwrap());
+        run(&store, Shape::Otel, &UpkeepConfig { anothers: true, ..all.clone() }, false, &mut Report::default()).await.unwrap();
+        let left = |from: u64| std::fs::read_dir(dir.join("metadata")).unwrap().filter(|entry| crate::catalog::version_of(entry.as_ref().unwrap().file_name().to_str().unwrap()).is_some_and(|version| version >= from)).count();
+        assert_eq!((dir.join("data/f1.parquet").exists(), dir.join("data/new.parquet").exists(), left(3), left(90)), (false, true, 1, 1));
+        let orphan = || long_ago(std::fs::File::create(dir.join("data/f1.parquet")).unwrap());
+        orphan();
+        run(&store, Shape::Otel, &all, false, &mut Report::default()).await.unwrap();
+        assert!(!dir.join("data/f1.parquet").exists());
+        orphan();
+        std::fs::write(at.strip_prefix("file://").unwrap(), kept).unwrap();
+        // The one version that is there cannot be read either.
+        assert_eq!(look(&store).await, said);
+        assert!(dir.join("data/f1.parquet").exists());
+        assert!(catalog.forget(&name).await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_delete_the_store_refuses_is_asked_again() {
         let dir = std::env::temp_dir().join(format!("siglake-upkeep-test-{}", uuid::Uuid::now_v7().simple()));
@@ -828,15 +1262,15 @@ mod tests {
         // A store that refuses half its deletes: asked once, some stay;
         // asked again often enough, none does.
         let refusing = Store { store: crate::faults::failing(store.store.clone(), "delete=0.5,seed=11"), ..store.clone() };
-        let failed = delete_waiting(&refusing, paths[..20].to_vec(), &[]).await;
+        let failed = delete_waiting(&refusing, &mut Line::default(), paths[..20].to_vec(), &[]).await.unwrap();
         assert!(failed > 0 && !names(&dir, "data").is_empty());
         let no_wait = [Duration::ZERO; 24];
-        assert_eq!(delete_waiting(&refusing, paths.clone(), &no_wait).await, 0);
+        assert_eq!(delete_waiting(&refusing, &mut Line::default(), paths.clone(), &no_wait).await.unwrap(), 0);
         assert!(names(&dir, "data").is_empty(), "{:?}", names(&dir, "data"));
         // Nothing to delete is nothing asked.
         let never = Store { store: crate::faults::failing(store.store.clone(), "delete=1"), ..store.clone() };
-        assert_eq!(delete_waiting(&never, Vec::new(), &[]).await, 0);
-        assert_eq!(delete_waiting(&never, paths[..3].to_vec(), &no_wait[..2]).await, 3);
+        assert_eq!(delete_waiting(&never, &mut Line::default(), Vec::new(), &[]).await.unwrap(), 0);
+        assert_eq!(delete_waiting(&never, &mut Line::default(), paths[..3].to_vec(), &no_wait[..2]).await.unwrap(), 3);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1773,7 +2207,7 @@ mod tests {
         // versions apart at its last look. A pass that was to look for
         // files no version names does not while one lies there, and has
         // not failed by that.
-        let (metrics, looks) = (Metrics::default(), |orphans_after| UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after, retention: None });
+        let (metrics, looks) = (Metrics::default(), |orphans_after| UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after, retention: None, anothers: false });
         run_counted(&store, Shape::Otel, &looks(None), &metrics).await;
         run_counted(&store, Shape::Otel, &looks(Some(Duration::ZERO)), &metrics).await;
         let figures = metrics.snapshot();
@@ -1935,7 +2369,7 @@ mod tests {
         doc["last-updated-ms"] = (doc["last-updated-ms"].as_i64().unwrap() - 3_600_000).into();
         std::fs::write(dir.join("metadata").join(&third), doc.to_string()).unwrap();
 
-        let (mut report, pass) = (Report::default(), UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None });
+        let (mut report, pass) = (Report::default(), UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None, anothers: false });
         run(&store, Shape::Otel, &pass, false, &mut report).await.unwrap();
         assert_eq!((report.versions_retired, report.versions_apart, report.orphans_not_looked_for, iceberg::versions(&store).await.unwrap()), (4, 0, false, vec![5]));
         assert!(report.orphans >= 1 && names(&dir, "data") == ["a.parquet", "b.parquet", "c.parquet"], "{report:?}");
@@ -2009,7 +2443,7 @@ mod tests {
         }
         // A whole pass that is told to look for files no version names:
         // it does not, and says so.
-        let (mut report, pass) = (Report::default(), UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None });
+        let (mut report, pass) = (Report::default(), UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: Some(Duration::ZERO), retention: None, anothers: false });
         run(&store, Shape::Otel, &pass, false, &mut report).await.unwrap();
         assert_eq!((report.versions_apart, report.orphans_not_looked_for, report.orphans), (2, true, 0));
         assert_eq!(serde_json::to_value(&report).unwrap()["orphans_not_looked_for"], true);

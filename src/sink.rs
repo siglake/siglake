@@ -1009,6 +1009,11 @@ pub async fn uploads_settled() {
     }
 }
 
+/// Tables, each by its location, that are kept in a catalog a test made and
+/// not in one the environment names: for the tests of a whole server.
+#[cfg(test)]
+pub(crate) static KEPT_IN: Mutex<Vec<(String, Arc<crate::catalog::Catalog>, crate::catalog::TableName)>> = Mutex::new(Vec::new());
+
 impl Store {
     /// Wait for this table's uploads that tasks of their own are ending or
     /// giving up ([`Upload::settled_of`]), [`UPLOADS_SETTLE`] at the most:
@@ -1168,6 +1173,10 @@ impl Store {
     /// The same store with the table's place in the catalog the environment
     /// names, when it names one (`SIGLAKE_CATALOG`, see [`crate::catalog`]).
     fn cataloged(self) -> Result<Store> {
+        #[cfg(test)]
+        if let Some((_, catalog, table)) = KEPT_IN.lock().expect("the tables of the tests").iter().find(|(url, ..)| *url == self.url) {
+            return Ok(self.in_catalog(catalog.clone(), table.clone()));
+        }
         let Some(catalog) = crate::catalog::Catalog::from_env()? else { return Ok(self) };
         let table = match std::env::var("SIGLAKE_CATALOG_TABLE") {
             Ok(name) if !name.trim().is_empty() => crate::catalog::TableName::parse(name.trim())?,

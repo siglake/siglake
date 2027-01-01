@@ -99,6 +99,10 @@ enum Msg {
     /// stalls, for a test.
     #[cfg(test)]
     Hold(flume::Receiver<()>),
+    /// The writer goes and has not failed, for a test: what its log still
+    /// has to get, it never does.
+    #[cfg(test)]
+    Leave,
     /// Says when the writer has done all it does for the messages before
     /// this one, for a test.
     #[cfg(test)]
@@ -128,6 +132,7 @@ pub struct WalThread(Arc<Thread>);
 /// by one ingest shard, for one table.
 pub struct WalWriter {
     dir: PathBuf,
+    /// What its files are named by, before their numbers ([`start_of`]).
     boot: u64,
     /// The log's number with its thread.
     log: u64,
@@ -186,7 +191,7 @@ impl WalThread {
                     // An acknowledged write may not be durable. There is no
                     // safe way to keep serving.
                     eprintln!("wal writer {shard} failed: {err:#}");
-                    std::process::abort();
+                    crate::commit::end();
                 }
             })
             .context("spawn wal writer")?;
@@ -202,8 +207,32 @@ impl WalThread {
     /// A log in `dir`, which this thread writes.
     pub fn writer(&self, dir: PathBuf) -> Result<WalWriter> {
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-        Ok(WalWriter { dir, boot: crate::metrics::unix_ms(), log: self.0.next_log.fetch_add(1, Relaxed), thread: self.clone() })
+        let unix_ms = crate::metrics::unix_ms();
+        #[cfg(test)]
+        let unix_ms = BEGUN_AT.lock().unwrap().iter().find(|(under, _)| dir.starts_with(under)).map_or(unix_ms, |(_, at)| *at);
+        Ok(WalWriter { dir, boot: start_of(unix_ms), log: self.0.next_log.fetch_add(1, Relaxed), thread: self.clone() })
     }
+}
+
+/// Logs that begin at a millisecond a test chose, each by a directory it is
+/// under.
+#[cfg(test)]
+pub(crate) static BEGUN_AT: std::sync::Mutex<Vec<(PathBuf, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// What the files of a log begun at `unix_ms` are named by, before their
+/// numbers: the millisecond, and six digits drawn by chance. Two servers on
+/// copies of one log may begin it in one millisecond. Were their files named
+/// alike, the record of what the one commits ([`record`]) would name the
+/// other's too, and the next start of that one would delete them unread, for
+/// rows that are in the table.
+///
+/// Up to 1.0.4 it was the millisecond alone, in thirteen digits. The files
+/// are read in the order of their names ([`left`]), and names of both forms
+/// stand in the order in which their logs were begun: the millisecond comes
+/// first in each, and `-` before a digit. Either is a whole number to every
+/// release ([`segment_name`], [`recorded`]).
+fn start_of(unix_ms: u64) -> u64 {
+    unix_ms * 1_000_000 + uuid::Uuid::now_v7().as_u128() as u64 % 1_000_000
 }
 
 impl WalThread {
@@ -219,6 +248,11 @@ impl WalThread {
 
 #[cfg(test)]
 impl WalWriter {
+    /// The writer thread goes at this place among its messages.
+    pub(crate) fn leave(&self) {
+        let _ = self.thread.0.tx.send(Msg::Leave);
+    }
+
     /// Wait until the writer has done all it does for what was sent to it
     /// before this.
     pub(crate) fn settle(&self) {
@@ -236,7 +270,7 @@ impl WalWriter {
 
     /// Start the file for segment `id` and return its path.
     pub fn open_segment(&self, id: u64) -> PathBuf {
-        let path = self.dir.join(format!("{:013}-{:08}.wal", self.boot, id));
+        let path = self.dir.join(format!("{:019}-{:08}.wal", self.boot, id));
         // Before anything can commit its rows: see [`Unfinished`].
         unfinished().lock().expect("the segments not finished").writing.insert(path.clone());
         let _ = self.thread.0.tx.send(Msg::Open { id: (self.log, id), path: path.clone() });
@@ -576,6 +610,8 @@ fn writer_loop(rx: flume::Receiver<Msg>, durable: watch::Sender<u64>, sync: WalS
                 Msg::Hold(until) => {
                     let _ = until.recv();
                 }
+                #[cfg(test)]
+                Msg::Leave => return Ok(()),
                 #[cfg(test)]
                 Msg::Settle(done) => settling.push(done),
             }
@@ -2476,6 +2512,53 @@ pub(crate) mod tests {
         assert_eq!((files(), late()), (0, 3));
         assert_eq!(recover(&dir, crate::batch::Shape::Otel, &HashSet::new()).unwrap().0.len(), 0);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The name of a file of a log is its own even where many logs begin in
+    /// one millisecond, as the copies of one log may in two servers.
+    #[test]
+    fn logs_that_begin_in_one_millisecond_name_their_files_apart() {
+        let dir = std::env::temp_dir().join(format!("siglake-wal-begun-{}", uuid::Uuid::now_v7().simple()));
+        BEGUN_AT.lock().unwrap().push((dir.clone(), 1766299990000));
+        let thread = WalThread::spawn(0, WalSync::Data, Arc::new(Metrics::default())).unwrap();
+        let logs: Vec<WalWriter> = (0..100).map(|n| thread.writer(dir.join(format!("copy-{n}/shard-00"))).unwrap()).collect();
+        let names: HashSet<String> = logs.iter().map(|log| log.open_segment(12).file_name().unwrap().to_str().unwrap().to_string()).collect();
+        // Of a hundred that draw among a million, two may draw the same.
+        assert!(names.len() > 95, "{} names: {names:?}", names.len());
+        assert!(names.iter().all(|name| name.len() == "1766299990000123456-00000012.wal".len() && name.starts_with("1766299990000") && name.ends_with("-00000012.wal")), "{names:?}");
+        BEGUN_AT.lock().unwrap().retain(|(under, _)| *under != dir);
+        logs[99].settle();
+        drop((logs, thread));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The files that a release up to 1.0.4 wrote, which are named by the
+    /// millisecond alone, and those of this one stand in one directory after
+    /// a server went forward, and back, and forward again.
+    #[test]
+    fn files_named_as_before_and_as_now_are_read_in_the_order_they_were_written() {
+        let before = ["1766299990000-00000000", "1766299990000-00000001", "1766299990002-00000000"];
+        let both = ["1766299990000-00000000", "1766299990000-00000001", "1766299990000000000-00000000", "1766299990001999999-00000000", "1766299990001999999-00000001", "1766299990002-00000000", "1766299990003000000-00000000"];
+        for names in [&before[..], &both[..]] {
+            let dir = std::env::temp_dir().join(format!("siglake-wal-names-{}", uuid::Uuid::now_v7().simple()));
+            let shard = dir.join("shard-00");
+            std::fs::create_dir_all(&shard).unwrap();
+            let paths: Vec<PathBuf> = names.iter().map(|name| shard.join(format!("{name}.wal"))).collect();
+            // The last is made first, so that the directory's order is no help.
+            for (n, path) in paths.iter().enumerate().rev() {
+                std::fs::write(path, frame_of(&request(n + 1), Encoding::Identity, None)).unwrap();
+            }
+            let read = |committed: &HashSet<SegmentName>| {
+                let (segments, let_go) = recover(&dir, crate::batch::Shape::Otel, committed).unwrap();
+                (segments.into_iter().flat_map(|segment| segment.payloads).collect::<Vec<_>>(), let_go)
+            };
+            let requests: Vec<Bytes> = (1..=names.len()).map(request).collect();
+            assert_eq!(read(&HashSet::new()), (requests.clone(), 0));
+            // A commit's record names each of either form, and no other.
+            let committed = recorded(&record(1, paths[1..].iter().cloned()));
+            assert_eq!((committed.len(), read(&committed)), (names.len() - 1, (requests[..1].to_vec(), names.len() - 1)));
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     #[test]

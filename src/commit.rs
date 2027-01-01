@@ -5,7 +5,8 @@
 //! into a single table commit. One commit carries every file from every
 //! worker, so the commit rate is set by the clock, not by the ingest rate.
 
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use tokio::task::JoinHandle;
 
 use crate::aggregates::TableAggregates;
 use crate::batch::{Partition, Shape};
-use crate::iceberg::{ColumnStats, DataFile, IndexFile, Table, TableOptions};
+use crate::iceberg::{ColumnStats, DataFile, IndexFile, NotKnown, SetBack, Table, TableOptions};
 use crate::merger::{MergeConfig, Merger};
 use crate::metrics::{unix_ms, Metrics};
 use crate::sink::{Store, StoredFile};
@@ -49,6 +50,10 @@ pub struct CommitConfig {
     /// The whole of what the files' indexes hold, for a table this
     /// committer makes to say of itself.
     pub index: Option<crate::index::IndexSet>,
+    /// See [`crate::iceberg::TableOptions::over_old`].
+    pub over_old: bool,
+    /// See [`crate::iceberg::TableOptions::from_older`].
+    pub from_older: bool,
     /// Put the files of commits together into larger ones behind ingest.
     pub merge: Option<MergeConfig>,
     /// Take old versions of the table out of the store as it goes.
@@ -59,16 +64,114 @@ pub struct CommitConfig {
     /// This server's name among the table's writers: its commits bear it,
     /// and the commits that bear it are the ones it merges.
     pub writer: Option<String>,
-    /// The name of this server's write-ahead log ([`crate::wal::log_name`]):
-    /// each commit of rows says under it which segments of the log it
-    /// covers.
-    pub log: Option<String>,
+    /// This server's write-ahead log: each commit of rows says under its
+    /// name which segments of the log it covers.
+    pub log: Option<Log>,
+    /// What the tables of one server have on their way together.
+    pub sends: Arc<Sends>,
+    /// The table is one of several of its server, which has the others to
+    /// see to while this one is opened, and opens it again later where that
+    /// fails, or, of the server's own table, ends its start. A server of one
+    /// table has nothing to do before it is open: it waits for as long as
+    /// something has the catalog locked.
+    pub one_of_several: bool,
     /// The places for merges and for merges of old files that the tables
     /// of one server share ([`crate::engine::Shared`]). The merger's own,
     /// when `None`.
     pub merge_places: Option<crate::merger::Places>,
     /// What the table's merger tells how many rows wait for it.
     pub behind: Option<Arc<crate::behind::Behind>>,
+}
+
+/// A server's write-ahead log, as its commits go by it.
+#[derive(Debug, Clone)]
+pub struct Log {
+    /// See [`crate::wal::log_name`].
+    pub name: String,
+    /// Where it lies, and beside it what the server remembers of requests
+    /// ([`crate::seen`]).
+    pub dir: std::path::PathBuf,
+    /// Whether the server stops where the table bears another record of this
+    /// log than its own ([`crate::iceberg::NotOurs`]), or goes on.
+    pub stop_at_another: bool,
+}
+
+/// How long a server that stops waits at the most for the versions of its
+/// tables that are on their way ([`Sends`]): for longer than a statement
+/// waits for a lock in the catalog's database.
+pub const STOP_WAITS: Duration = crate::catalog::LOCK_WAIT.saturating_add(Duration::from_secs(1));
+
+/// The versions that a server has on their way to its tables, of all of them
+/// together, and whether it sends any more.
+///
+/// A server that stops at one table's commit ends with those of the others
+/// where they are. One that waits in the catalog's database is made there
+/// after its server, and the next server stops at it in its turn: a stop for
+/// each table. So none is sent once a stop is decided, and those that are out
+/// have some seconds to come back: what they made is in the table before the
+/// next start looks.
+#[derive(Debug, Default)]
+pub struct Sends {
+    stopped: AtomicBool,
+    out: tokio::sync::watch::Sender<usize>,
+}
+
+/// One that is on its way, until this is let go of.
+pub(crate) struct Sending<'a>(&'a Sends);
+
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        self.0.out.send_modify(|out| *out -= 1);
+    }
+}
+
+impl Sends {
+    /// Before a version is sent. Where the server stops this never comes
+    /// back: nothing is sent, and the process ends.
+    pub(crate) async fn one(&self) -> Sending<'_> {
+        self.out.send_modify(|out| *out += 1);
+        let sending = Sending(self);
+        // Counted first and asked then, as a stop is said first and counts
+        // then: one of the two sees the other.
+        if self.stopped.load(SeqCst) {
+            drop(sending);
+            return std::future::pending().await;
+        }
+        sending
+    }
+
+    /// None is sent from here on, and those on their way are waited for, no
+    /// longer than [`STOP_WAITS`]. How many there were, and how many of them
+    /// are still out.
+    async fn stop(&self) -> (usize, usize) {
+        self.stopped.store(true, SeqCst);
+        let mut out = self.out.subscribe();
+        let were = *out.borrow_and_update();
+        if were > 0 {
+            eprintln!("new versions of the server's tables that are on their way: {were}. It waits for them for {} s at the most, and ends then", STOP_WAITS.as_secs());
+        }
+        let left = match tokio::time::timeout(STOP_WAITS, out.wait_for(|out| *out == 0)).await {
+            Ok(_) => 0,
+            Err(_) => *self.out.borrow(),
+        };
+        if left > 0 {
+            eprintln!("not back by then: {left} of {were}. Where one is made after this, the next start says so and stops as well");
+        }
+        (were, left)
+    }
+}
+
+/// The end of the process where it cannot go on, which has been said: where a
+/// commit failed or waits for a log that has, where a log cannot be written,
+/// and where a batch cannot be. With the status of any program that fails and
+/// says why. As at once as
+/// `std::process::abort` is: no thread goes on, and nothing runs that a
+/// program does as it exits, which could wait for one that holds a lock. But
+/// it is no signal and leaves no core, by which whoever runs the server would
+/// take it for a crash.
+pub(crate) fn end() -> ! {
+    // SAFETY: it takes a number and does not come back.
+    unsafe { libc::_exit(1) }
 }
 
 /// The files among `pending` whose batches are whole there, taken out of
@@ -136,9 +239,26 @@ pub struct CommitterHandle {
     /// What the table said of this server's write-ahead log as the
     /// committer opened it ([`crate::wal::record`]).
     logged: Option<String>,
+    /// Said once the table is to be closed, see [`CommitterHandle::stops`].
+    stops: Arc<AtomicBool>,
+    /// See [`CommitterHandle::is_set_back`].
+    set_back: Arc<AtomicBool>,
 }
 
 impl CommitterHandle {
+    /// The table is to be closed. From here on the committer does not wait
+    /// for a catalog that names an older version than it has: it commits
+    /// nothing there, and ends with the rows in the log.
+    pub fn stops(&self) {
+        self.stops.store(true, Relaxed);
+    }
+
+    /// Whether the catalog named an older version of the table than the
+    /// committer has, when it was last asked.
+    pub fn is_set_back(&self) -> bool {
+        self.set_back.load(Relaxed)
+    }
+
     /// The log segments this server's last commit before this start put in
     /// the table, as the table records them.
     pub fn logged(&self) -> Option<&str> {
@@ -162,11 +282,28 @@ pub fn spawn_committer(
     files: flume::Receiver<StoredFile>,
     metrics: Arc<Metrics>,
 ) -> Result<CommitterHandle> {
+    let stops = Arc::new(AtomicBool::new(false));
+    let mut set_back = Arc::new(AtomicBool::new(false));
     // Open the table before taking any data, so a bad location fails at
     // startup and not after rows have been acknowledged.
     let mut table = match (&store, cfg.catalog) {
         (Some(store), true) => {
-            let mut table = rt.block_on(Table::open_or_create(store.clone(), TableOptions { shape: cfg.shape, partition: cfg.partition, sorted: cfg.sorted, positions: cfg.positions, fields: cfg.fields, minutes: cfg.minutes, attributes: cfg.attributes, index: cfg.index }))?;
+            let options = TableOptions { shape: cfg.shape, partition: cfg.partition, sorted: cfg.sorted, positions: cfg.positions, fields: cfg.fields, minutes: cfg.minutes, attributes: cfg.attributes, index: cfg.index, over_old: cfg.over_old, from_older: cfg.from_older };
+            // Where the table is gone on with from an older version, or is made over an old one's files, some of the requests
+            // that are remembered beside the log have their rows in what is no part of it, and are not to be answered for as
+            // if it had them. One that is sent again to fill it is taken.
+            let mut leaving = || {
+                if let Some(log) = &cfg.log {
+                    if crate::seen::forget(&log.dir)? > 0 {
+                        eprintln!("the requests whose rows were committed are not remembered, since some of those rows leave the table or were in the old one: one that is sent again is taken again");
+                    }
+                }
+                Ok(())
+            };
+            let mut table = match cfg.one_of_several {
+                true => rt.block_on(Table::open_or_create_and(store.clone(), options, &mut leaving)),
+                false => rt.block_on(Table::open_or_create_once_let(store.clone(), options, &mut leaving)),
+            }?;
             // A reader takes the table's word for what its indexes hold.
             if table.index_positions() != cfg.positions {
                 anyhow::bail!(
@@ -203,12 +340,21 @@ pub fn spawn_committer(
             // it alone named leave the store.
             table.keep_snapshots_for(cfg.upkeep.as_ref().map(|upkeep| upkeep.keep));
             table.write_as(cfg.writer.as_deref());
+            table.sends_by(cfg.sends.clone());
+            set_back = table.waits_until(stops.clone());
             Some(table)
         }
         _ => None,
     };
-    let logged = match (&table, &cfg.log) {
-        (Some(table), Some(log)) => table.logged(log),
+    // What the log is read back by is what each commit of rows then holds
+    // the table to.
+    let logged = match (&mut table, &cfg.log) {
+        (Some(table), Some(log)) => {
+            if !log.stop_at_another {
+                table.goes_past_another_record();
+            }
+            table.commits_log(&log.name)
+        }
         _ => None,
     };
     let task = rt.spawn(async move {
@@ -250,7 +396,9 @@ pub fn spawn_committer(
         let quiet = cfg.merge.as_ref().and_then(|merge| merge.quiet);
         let (mut rows_at, mut settled) = (Instant::now(), false);
         let elsewhere = cfg.compactor;
-        while !closed {
+        // Set where the server is to stop and the catalog names an older version than it has.
+        let mut held_back: Option<(anyhow::Error, u64)> = None;
+        'commits: while !closed {
             let lost_now = metrics.commit_conflicts.load(Relaxed);
             pace = next_pace(pace, cfg.interval, lost_now - lost);
             lost = lost_now;
@@ -298,7 +446,7 @@ pub fn spawn_committer(
                             metrics.file_list_bytes.fetch_add(outcome.file_list_bytes, Relaxed);
                         }
                         Ok(None) => {}
-                        Err(err) => eprintln!("old snapshots stay in the metadata for now: {err:#}"),
+                        Err(err) => table.say_left("old snapshots stay in the metadata for now", &err),
                     }
                 }
                 // The store is looked over beside the commits, one look at
@@ -311,7 +459,12 @@ pub fn spawn_committer(
                     // objects to delete. Held for three looks, so a look
                     // that is late does not lose it, and a server that has
                     // gone is replaced within that time.
-                    match table.keep_as(&keeper, (cfg.interval * 3).max(Duration::from_secs(30))).await {
+                    let asked = match table.is_set_back().await {
+                        Ok(()) => table.keep_as(&keeper, (cfg.interval * 3).max(Duration::from_secs(30))).await,
+                        // Nothing is deleted by a version older than this server's.
+                        Err(err) => Err(err),
+                    };
+                    match asked {
                         Ok(true) => {
                             // The keeper also merges what writers that have
                             // left the table had waiting: planned below,
@@ -334,7 +487,7 @@ pub fn spawn_committer(
                                         metrics.retention_bytes.fetch_add(dropped.bytes, Relaxed);
                                     }
                                     Ok(_) => {}
-                                    Err(err) => eprintln!("rows past the table's retention stay for now: {err:#}"),
+                                    Err(err) => table.say_left("rows past the table's retention stay for now", &err),
                                 }
                             }
                             // And lists the commits no merge takes again
@@ -355,7 +508,7 @@ pub fn spawn_committer(
                                     }
                                     Ok(_) => break,
                                     Err(err) => {
-                                        eprintln!("the table's settled commits stay in manifests of their own for now: {err:#}");
+                                        table.say_left("the table's settled commits stay in manifests of their own for now", &err);
                                         break;
                                     }
                                 }
@@ -363,7 +516,7 @@ pub fn spawn_committer(
                             // And the lists of its files an earlier release
                             // left without a sum have one from here on.
                             if let Err(err) = table.seal().await {
-                                eprintln!("the table's lists of files stay as they are for now: {err:#}");
+                                table.say_left("the table's lists of files stay as they are for now", &err);
                             }
                             let (store, cfg, metrics, shape) = (store.clone(), cfg.clone(), metrics.clone(), table.options().shape);
                             upkeep = Some(tokio::spawn(async move { crate::upkeep::run_counted(&store, shape, &cfg, &metrics).await }));
@@ -373,7 +526,7 @@ pub fn spawn_committer(
                                 merger.keeps(false);
                             }
                         }
-                        Err(err) => eprintln!("could not ask who keeps the table, so no look over the store this time: {err:#}"),
+                        Err(err) => table.say_left("could not ask who keeps the table, so no look over the store this time", &err),
                     }
                     // A keeper with no rows of its own coming plans at no
                     // other time.
@@ -435,7 +588,7 @@ pub fn spawn_committer(
                         // The log has failed, and the server ends with it:
                         // these rows stay out of the table.
                         eprintln!("commit not made: {err:#}");
-                        std::process::abort();
+                        end();
                     }
                 }
             }
@@ -448,6 +601,7 @@ pub fn spawn_committer(
             };
             let rows: u64 = batch.iter().map(|f| f.rows).sum();
             let count = batch.len() as u64;
+            let mut known = true;
             if let (Some(table), Some(store)) = (table.as_mut(), store.as_ref()) {
                 let files: Vec<DataFile> = batch
                     .iter()
@@ -490,7 +644,7 @@ pub fn spawn_committer(
                     .log
                     .as_ref()
                     .filter(|_| !logged.is_empty())
-                    .map(|log| (log.as_str(), crate::wal::record(unix_ms(), logged.iter().cloned().chain(crate::wal::committed_and_held(&logged)))));
+                    .map(|log| (log.name.as_str(), crate::wal::record(unix_ms(), logged.iter().cloned().chain(crate::wal::committed_and_held(&logged)))));
                 match table.append_logged(&files, delta.as_ref(), record.as_ref().map(|(log, record)| (*log, record.as_str()))).await {
                     Ok(outcome) => {
                         metrics.commit_conflicts.fetch_add(u64::from(outcome.conflicts), Relaxed);
@@ -503,12 +657,39 @@ pub fn spawn_committer(
                         metrics.file_list_ns.fetch_add(outcome.file_list_ns, Relaxed);
                         metrics.file_list_bytes.fetch_add(outcome.file_list_bytes, Relaxed);
                     }
+                    // No log bears these rows, and whether they are in the
+                    // table cannot be told. They are let go of as committed
+                    // rows are, and counted apart ([`Metrics::rows_in_doubt`]).
+                    // Rows a log bears are never let go of so, whatever is
+                    // said of their commit: the log is what still has them.
+                    Err(err) if record.is_none() && err.is::<NotKnown>() => {
+                        eprintln!("rows may be lost: {err:#}. The server goes on");
+                        known = false;
+                    }
+                    // Told to stop while the catalog names an older version
+                    // than this server has: nothing is committed there, and
+                    // the log keeps the rows.
+                    Err(err) if record.is_some() && err.is::<SetBack>() => {
+                        held_back = Some((err, rows));
+                        break 'commits;
+                    }
                     Err(err) => {
-                        // The table cannot be advanced. Stop loudly: the
-                        // files are in the store and the WAL still holds
-                        // their rows, so a restart loses nothing.
+                        // The table cannot be advanced, or bears what is not
+                        // this server's. Stop loudly: the files are in the
+                        // store and the WAL still holds their rows, so a
+                        // restart loses nothing.
                         eprintln!("commit failed: {err:#}");
-                        std::process::abort();
+                        #[cfg(test)]
+                        tests::STOPPING.lock().unwrap().push(store.url.clone());
+                        // What is taken while this waits is read back from
+                        // the log. Without one it is lost with the rest, and
+                        // no start stops at a version that is made late.
+                        if cfg.log.is_some() {
+                            cfg.sends.stop().await;
+                        }
+                        #[cfg(test)]
+                        tests::stopped(&store.url, &err).await;
+                        end();
                     }
                 }
             }
@@ -527,7 +708,9 @@ pub fn spawn_committer(
             // counted as committed, so that whoever sees them committed
             // also sees their merge under way.
             if let (Some(merger), Some(table)) = (merger.as_mut(), table.as_mut()) {
-                merger.keep(&mut batch);
+                if known {
+                    merger.keep(&mut batch);
+                }
                 merger.settle(table, None).await;
                 merger.plan(table).await;
             }
@@ -557,9 +740,18 @@ pub fn spawn_committer(
                 }
             }
             metrics.commit_ns.fetch_add(commit_ns, Relaxed);
-            metrics.commits.fetch_add(1, Relaxed);
-            metrics.rows_committed.fetch_add(rows, Relaxed);
-            metrics.files_committed.fetch_add(count, Relaxed);
+            if known {
+                metrics.commits.fetch_add(1, Relaxed);
+                metrics.rows_committed.fetch_add(rows, Relaxed);
+                metrics.files_committed.fetch_add(count, Relaxed);
+            }
+        }
+        if let Some((_, rows)) = &mut held_back {
+            // What the workers still have goes the same way.
+            while let Ok(file) = files.recv_async().await {
+                pending.push(file);
+            }
+            *rows += pending.iter().map(|file| file.rows).sum::<u64>();
         }
         // The last commit is made. Merges under way are finished and put
         // in the table: what they have stored is not left unnamed. One
@@ -589,17 +781,104 @@ pub fn spawn_committer(
             match published.await {
                 Ok(true) => eprintln!("the file list under its fixed name was not the newest version's: written again"),
                 Ok(false) => {}
-                Err(err) => eprintln!("the file list under its fixed name was not checked: {err:#}"),
+                Err(err) => table.say_left("the file list under its fixed name was not checked", &err),
             }
         }
-        Ok(waited)
+        match held_back {
+            Some((err, rows)) => Err(err.context(format!("{rows} rows are not in the table and stay in the write-ahead log, from which the next start reads them"))),
+            None => Ok(waited),
+        }
     });
-    Ok(CommitterHandle { task, logged })
+    Ok(CommitterHandle { task, logged, stops, set_back })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The servers that stopped with a commit that failed, each by where its
+    /// table is and with what it said.
+    pub(crate) static STOPPED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+    /// Those that are about to, by where the table is that they stop at.
+    pub(crate) static STOPPING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    /// In the place of the end of the process, which is every test's: from
+    /// here on this committer does nothing more.
+    pub(super) async fn stopped(url: &str, err: &anyhow::Error) {
+        STOPPED.lock().unwrap().push((url.to_string(), format!("{err:#}")));
+        std::future::pending().await
+    }
+
+    /// The end of a server whose commit failed is an exit with status 1, and
+    /// no signal: of a process of its own, which is this test run again with
+    /// a word to say so. What it was to do as it exits is not done.
+    #[test]
+    fn a_server_whose_commit_failed_exits_with_a_status_and_by_no_signal() {
+        use std::os::unix::process::ExitStatusExt;
+        extern "C" fn at_exit() {
+            println!("what is done at an exit is done");
+        }
+        const ENDS: &str = "SIGLAKE_TEST_ENDS";
+        if std::env::var_os(ENDS).is_some() {
+            // SAFETY: the function lives as long as the program.
+            unsafe { libc::atexit(at_exit) };
+            // Another thread is in the middle of something, for good.
+            std::thread::spawn(|| std::thread::sleep(Duration::from_secs(3600)));
+            end();
+        }
+        let this = std::env::current_exe().unwrap();
+        let ended = std::process::Command::new(this).args(["--exact", "commit::tests::a_server_whose_commit_failed_exits_with_a_status_and_by_no_signal", "--nocapture"]).env(ENDS, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&ended.stdout);
+        assert_eq!((ended.status.code(), ended.status.signal(), ended.status.core_dumped()), (Some(1), None, false), "{said}");
+        assert!(said.contains("running 1 test") && !said.contains("at an exit"), "{said}");
+    }
+
+    /// A server that stops waits for what is on its way until the last of it
+    /// is back, and no longer than it says, by a clock that moves only while
+    /// all wait. What comes to be sent after the stop is decided never is.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_stop_waits_for_what_is_out_and_no_longer_than_it_says() {
+        // How long each of those out takes, and what the stop then finds.
+        let second = Duration::from_secs(1);
+        for (takes, waits, left) in [(vec![], Duration::ZERO, 0), (vec![second], second, 0), (vec![second, second * 2], second * 2, 0), (vec![second, second * 3600], STOP_WAITS, 1)] {
+            let sends = Arc::new(Sends::default());
+            for takes in &takes {
+                let (sends, takes, (told, out)) = (sends.clone(), *takes, tokio::sync::oneshot::channel());
+                tokio::spawn(async move {
+                    let _out = sends.one().await;
+                    told.send(()).unwrap();
+                    tokio::time::sleep(takes).await;
+                });
+                out.await.unwrap();
+            }
+            let from = tokio::time::Instant::now();
+            let late = async {
+                tokio::time::sleep(second / 2).await;
+                tokio::time::timeout(second * 7200, sends.one()).await.is_err()
+            };
+            let (stopped, never_sent) = tokio::join!(async { (sends.stop().await, from.elapsed()) }, late);
+            assert_eq!((stopped, never_sent), (((takes.len(), left), waits), true), "{takes:?}");
+        }
+    }
+
+    /// So it is with a table kept by its own directory: what makes its
+    /// version is not sent once the server stops.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_table_kept_by_its_own_directory_sends_nothing_for_a_server_that_stops() {
+        use crate::iceberg::tests::{delta, there};
+        let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: String::new(), url: "memory:///sends-nothing".to_string(), pointer: None, again: None };
+        let sends = Arc::new(Sends::default());
+        let mut table = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        table.sends_by(sends.clone());
+        table.append(&[there(&store, "f1", 1).await], Some(&delta(1, "api"))).await.unwrap();
+        let before = table.version();
+        assert_eq!(sends.stop().await, (0, 0));
+        let (late, counted) = ([there(&store, "f2", 2).await], delta(2, "api"));
+        assert!(tokio::time::timeout(Duration::from_secs(3600), table.append(&late, Some(&counted))).await.is_err());
+        let now = Table::open(store, TableOptions::default()).await.unwrap().unwrap();
+        assert_eq!((now.version(), now.total_rows()), (before, 10));
+    }
 
     #[test]
     fn a_batch_is_committed_when_all_its_files_have_arrived() {
@@ -673,5 +952,106 @@ mod tests {
             pace = next_pace(pace, interval, 0);
         }
         assert_eq!(pace, interval);
+    }
+
+    /// A server without a write-ahead log goes on where the answer to a
+    /// commit of rows is lost and the table no longer says whether it was
+    /// made: here another writer has merged them into another file, and
+    /// upkeep has retired their version. The rows are not put in again, are
+    /// counted apart from those committed, and what comes after them goes
+    /// into the table. Nor are their file's bytes kept for a merge that
+    /// nobody plans.
+    #[test]
+    fn a_server_without_a_log_goes_on_after_rows_of_which_it_is_not_known_whether_they_are_in_the_table() {
+        use crate::catalog::{Catalog, Fate, TableName};
+        use object_store::ObjectStoreExt;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+        let catalog = Catalog::memory();
+        let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: String::new(), url: "memory:///goes-on".to_string(), pointer: None, again: None };
+        let place = || store.clone().in_catalog(catalog.clone(), TableName { namespace: "tests".to_string(), table: "goes-on".to_string() });
+        let cfg = CommitConfig {
+            interval: Duration::from_secs(1),
+            catalog: true,
+            sorted: true,
+            shape: Shape::Otel,
+            partition: Partition::None,
+            column_stats: false,
+            aggregates: false,
+            positions: false,
+            fields: false,
+            minutes: false,
+            attributes: Default::default(),
+            index: None,
+            over_old: false,
+            from_older: false,
+            merge: Some(MergeConfig { policy: Default::default(), jobs: 1, old_jobs: 1, fetches: 1, keep_bytes: 1 << 20, left_after: None, quiet: None, runtime: runtime.handle().clone(), fold: None }),
+            upkeep: None,
+            compactor: false,
+            writer: None,
+            log: None,
+            sends: Default::default(),
+            one_of_several: false,
+            merge_places: None,
+            behind: None,
+        };
+        let metrics = Arc::new(Metrics::default());
+        let (send, input) = flume::unbounded();
+        let committer = spawn_committer(runtime.handle(), cfg, Some(place()), input, metrics.clone()).unwrap();
+        let rows = crate::room::tests::said_by_resources(Shape::Otel, b"a", 10, 10);
+        let made = crate::parquet_out::encode(&rows, &crate::parquet_out::writer_properties(&Default::default(), Shape::Otel).unwrap(), 0, Vec::new()).unwrap();
+        let stored = |name: &str, rows: u64| StoredFile { relative_path: format!("data/{name}.parquet"), size: 4, index: None, index_tail: 0, index_blob: None, summary: None, metadata: made.metadata.clone(), rows, min_ts_ns: 0, max_ts_ns: 0, day: None, tokens: crate::pipeline::BatchTokens::new(Vec::new(), 1, None), kept: Some((vec![0u8; 4].into(), None)), waits: None };
+        let file = |name: &str, rows: u64| DataFile { path: store.url_for(&format!("data/{name}.parquet")), size: 4, rows, min_ts_ns: 0, max_ts_ns: 0, sorted: true, day: None, stats: None, index: None, index_blob: None };
+        let committed = |rows: u64| {
+            let metrics = metrics.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(60), async {
+                    while metrics.rows_committed.load(Relaxed) < rows {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .expect("the server goes on");
+            }
+        };
+        let held = runtime.block_on(async {
+            for name in ["before", "in-doubt", "merged", "others-1", "others-2"] {
+                store.store.put(&store.key(&format!("data/{name}.parquet")), vec![0u8; 4].into()).await.unwrap();
+            }
+            send.send(stored("before", 10)).unwrap();
+            committed(10).await;
+            let answer = catalog.lose_an_answer(Fate::Done);
+            send.send(stored("in-doubt", 20)).unwrap();
+            answer.done().await;
+            let mut other = Table::open(place(), TableOptions::default()).await.unwrap().unwrap();
+            other.keep_snapshots_for(Some(Duration::ZERO));
+            let groups = other.list_files().await.unwrap();
+            let all: Vec<_> = other.manifests().to_vec().into_iter().zip(groups).map(|(manifest, files)| (manifest, files.as_ref().clone())).collect();
+            other.replace(&all, &[file("merged", 30)]).await.unwrap();
+            for name in ["others-1", "others-2"] {
+                other.append(&[file(name, 1)], None).await.unwrap();
+            }
+            // By the clock of the machine: the runtime's stands still.
+            std::thread::sleep(Duration::from_millis(20));
+            other.expire(unix_ms() as i64).await.unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            let keep = crate::upkeep::UpkeepConfig { keep: Duration::ZERO, interval: Duration::ZERO, orphans_after: None, retention: None, anothers: false };
+            let mut report = crate::upkeep::Report::default();
+            crate::upkeep::run(&place(), Shape::Otel, &keep, false, &mut report).await.unwrap();
+            assert_eq!(report.versions_retired, other.version() - 1);
+            answer.over();
+            send.send(stored("after", 40)).unwrap();
+            committed(50).await;
+            assert_eq!(metrics.merge_held_bytes.load(Relaxed), 8);
+            drop(send);
+            committer.join().await.unwrap();
+            crate::iceberg::read_snapshot_from_manifests(&place(), Shape::Otel).await.unwrap().unwrap()
+        });
+        let mut names: Vec<&str> = held.files.iter().map(|file| file.path.rsplit('/').next().unwrap()).collect();
+        names.sort();
+        assert_eq!((names, held.rows), (vec!["after.parquet", "merged.parquet", "others-1.parquet", "others-2.parquet"], 72));
+        // The 20 rows are not among those the server says it has committed.
+        assert_eq!((metrics.commits.load(Relaxed), metrics.rows_committed.load(Relaxed), metrics.files_committed.load(Relaxed)), (2, 50, 2));
+        let said = metrics.snapshot();
+        assert!(said.commits_in_doubt >= 1 && said.rows_in_doubt >= 20, "{} commits, {} rows", said.commits_in_doubt, said.rows_in_doubt);
     }
 }

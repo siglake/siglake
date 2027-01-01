@@ -74,7 +74,7 @@ use serde_json::json;
 use tokio::task::JoinHandle;
 
 use crate::batch::{Partition, Shape};
-use crate::iceberg::{writer_name, Table, TableOptions};
+use crate::iceberg::{writer_name, SetBack, Table, TableOptions};
 use crate::merge::Policy;
 use crate::catalog::{Catalog, TableName};
 use crate::merger::{MergeConfig, Merger, Owed, Places, Scope};
@@ -328,6 +328,7 @@ fn done(metrics: &Metrics) -> serde_json::Map<String, serde_json::Value> {
         ("left_merges", count(&metrics.left_merges)),
         ("merge_commits", count(&metrics.merge_commits)),
         ("merge_failures", count(&metrics.merge_failures)),
+        ("merges_overtaken", count(&metrics.merges_overtaken)),
         ("merges_bound_by_bytes", count(&metrics.merges_bound_by_bytes)),
         ("merges_refused_for_positions", count(&metrics.merges_refused_for_positions)),
         ("commit_conflicts", count(&metrics.commit_conflicts)),
@@ -383,9 +384,16 @@ fn sharing(at_work: &[(String, String)], namespace: &str) -> Vec<String> {
 struct Unasked(Option<Instant>);
 
 impl Unasked {
+    fn due(&self) -> bool {
+        self.0.is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+    }
+
     fn say(&mut self, what: std::fmt::Arguments<'_>, err: &anyhow::Error) {
-        if self.0.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
-            eprintln!("{what}, and that is tried again at each look: {err:#}");
+        if self.due() {
+            let line = format!("{what}, and that is tried again at each look: {err:#}");
+            #[cfg(test)]
+            tests::SAID.lock().expect("what was said").push(line.clone());
+            eprintln!("{line}");
             self.0 = Some(Instant::now());
         }
     }
@@ -671,9 +679,19 @@ async fn compact_table(
 
     // The table is its first writer's to make.
     let options = TableOptions { shape, partition, ..Default::default() };
+    let mut unopened = Unasked::default();
     let mut table = loop {
-        if let Some(table) = Table::open(store.clone(), options).await? {
-            break table;
+        match Table::open(store.clone(), options).await {
+            Ok(Some(table)) => break table,
+            // Not one that is still to be made, where its files are there.
+            Ok(None) if unopened.due() => match Table::not_in_catalog(&store).await {
+                Ok(Some(old)) => unopened.say(format_args!("the table{called} has no compactor"), &old.into()),
+                Ok(None) => unopened.0 = Some(Instant::now()),
+                Err(err) => unopened.say(format_args!("the table{called} has no compactor"), &err),
+            },
+            Ok(None) => {}
+            Err(err) if crate::catalog::waited_out(&err) || err.is::<SetBack>() => unopened.say(format_args!("the table{called} could not be opened"), &err),
+            Err(err) => return Err(err),
         }
         tokio::select! {
             _ = tokio::time::sleep(look) => {}
@@ -686,6 +704,7 @@ async fn compact_table(
         interval: Duration::from_secs_f64(args.upkeep_interval_secs),
         orphans_after: (args.upkeep_orphan_secs > 0.0).then(|| Duration::from_secs_f64(args.upkeep_orphan_secs)),
         retention: (args.retention_secs > 0.0).then(|| Duration::from_secs_f64(args.retention_secs)),
+        anothers: false,
     });
     table.keep_snapshots_for(upkeep.as_ref().map(|upkeep| upkeep.keep));
     table.write_as(Some(&name));
@@ -755,6 +774,11 @@ async fn compact_table(
     let (mut unread, mut unkept) = (Unasked::default(), Unasked::default());
     loop {
         looks += 1;
+        // Set while the catalog does not have the table: nothing is begun on
+        // it then, and the looks over the store fail. And while it names an
+        // older version than this compactor has: then no look is begun
+        // either, which would go by that version.
+        let (mut gone, mut set_back) = (false, false);
         // What other writers have committed since the last look.
         match table.refresh().await {
             Ok(new) => {
@@ -765,7 +789,10 @@ async fn compact_table(
                     (news, settled) = (Instant::now(), false);
                 }
             }
-            Err(err) => unread.say(format_args!("the newest version of the table{called} could not be read"), &err),
+            Err(err) => {
+                (gone, set_back) = (err.is::<crate::iceberg::NotInCatalog>(), err.is::<SetBack>());
+                unread.say(format_args!("the newest version of the table{called} could not be read"), &err);
+            }
         }
         // One that waits asks as soon as the version it has just read names
         // nobody, or a name that has run out, and not only at its next turn.
@@ -783,6 +810,8 @@ async fn compact_table(
                     merger.keeps(keeps);
                     kept.set(keeps);
                 }
+                // Said at the look before it.
+                Err(err) if set_back && err.is::<SetBack>() => {}
                 Err(err) => unkept.say(format_args!("could not ask who keeps the table{called}"), &err),
             }
         }
@@ -791,7 +820,9 @@ async fn compact_table(
         if leaving && merger.idle() {
             break;
         }
-        if merger.keeping() && !leaving {
+        if let (true, true, false, Some(cfg)) = (gone, merger.keeping(), leaving, upkeep.as_ref()) {
+            look_over_store(&table, cfg, &metrics, &mut look_over, &mut looked_over);
+        } else if merger.keeping() && !leaving && !set_back {
             merger.plan(&mut table).await;
             if let Some(quiet) = quiet {
                 // And once more after whatever a merge has put in the
@@ -909,12 +940,17 @@ async fn tidy(table: &mut Table, cfg: &UpkeepConfig, merger: &Merger, metrics: &
             metrics.file_list_bytes.fetch_add(outcome.file_list_bytes, Relaxed);
         }
         Ok(None) => {}
-        Err(err) => eprintln!("old snapshots stay in the metadata for now: {err:#}"),
+        Err(err) => {
+            table.say_left("old snapshots stay in the metadata for now", &err);
+            // What follows would come to the same.
+            if err.is::<SetBack>() {
+                return;
+            }
+        }
     }
-    if looked_over.elapsed() < cfg.interval || look_over.as_ref().is_some_and(|look| !look.is_finished()) {
+    if !look_is_due(cfg, look_over, looked_over) {
         return;
     }
-    *looked_over = Instant::now();
     // The table's own word on how long first, then what this compactor is told.
     if let Some(retention) = table.retention().or(cfg.retention) {
         match crate::upkeep::drop_old(table, retention, &merger.reading(), false).await {
@@ -925,7 +961,7 @@ async fn tidy(table: &mut Table, cfg: &UpkeepConfig, merger: &Merger, metrics: &
                 metrics.retention_bytes.fetch_add(dropped.bytes, Relaxed);
             }
             Ok(_) => {}
-            Err(err) => eprintln!("rows past the table's retention stay for now: {err:#}"),
+            Err(err) => table.say_left("rows past the table's retention stay for now", &err),
         }
     }
     // And the commits no merge takes again are listed in fewer manifests.
@@ -945,7 +981,7 @@ async fn tidy(table: &mut Table, cfg: &UpkeepConfig, merger: &Merger, metrics: &
             }
             Ok(_) => break,
             Err(err) => {
-                eprintln!("the table's settled commits stay in manifests of their own for now: {err:#}");
+                table.say_left("the table's settled commits stay in manifests of their own for now", &err);
                 break;
             }
         }
@@ -953,8 +989,22 @@ async fn tidy(table: &mut Table, cfg: &UpkeepConfig, merger: &Merger, metrics: &
     // And the lists of its files an earlier release left without a sum have
     // one from here on.
     if let Err(err) = table.seal().await {
-        eprintln!("the table's lists of files stay as they are for now: {err:#}");
+        table.say_left("the table's lists of files stay as they are for now", &err);
     }
+    look_over_store(table, cfg, metrics, look_over, looked_over);
+}
+
+/// Whether the next look over the table's store is due, and none is under way.
+fn look_is_due(cfg: &UpkeepConfig, look_over: &Option<JoinHandle<()>>, looked_over: &Instant) -> bool {
+    looked_over.elapsed() >= cfg.interval && look_over.as_ref().is_none_or(|look| look.is_finished())
+}
+
+/// Begin that look, where it is due.
+fn look_over_store(table: &Table, cfg: &UpkeepConfig, metrics: &Arc<Metrics>, look_over: &mut Option<JoinHandle<()>>, looked_over: &mut Instant) {
+    if !look_is_due(cfg, look_over, looked_over) {
+        return;
+    }
+    *looked_over = Instant::now();
     let (store, cfg, metrics, shape) = (table.store().clone(), cfg.clone(), metrics.clone(), table.options().shape);
     *look_over = Some(tokio::spawn(async move { crate::upkeep::run_counted(&store, shape, &cfg, &metrics).await }));
 }
@@ -1009,6 +1059,9 @@ async fn answer(listener: tokio::net::TcpListener, metrics: Arc<Metrics>) {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    /// What compactors said of what they could not ask or read ([`Unasked`]).
+    pub(super) static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
     /// A compactor bounds the stored bytes a merged file has sources of as
     /// `--max-file-gib` says: 128 GiB unless told, and none at 0.
@@ -1082,9 +1135,120 @@ mod tests {
         assert!(owed[0]["alike"].as_u64().unwrap() >= u64::from(crate::merger::ALIKE_PLAIN) && owed[0]["failures"].as_u64() == report["merge_failures"].as_u64(), "{report}");
         assert_eq!((owed[0]["what"].as_str(), owed[0]["commits"].as_u64()), (Some("a merge"), Some(4)), "{report}");
         assert!(owed[0]["first_file"].as_str().unwrap().contains("data/gone-") && owed[0]["way"].as_str() == Some("the store refuses the request: no such object"), "{report}");
-        // The command itself: its status is not zero.
+        // The command itself: its status is not zero. It ends as one that waits for every name of the process that is put off.
+        let one = crate::sink::one_at_a_time().blocking_lock();
         let stopped = run_compact(args).unwrap_err();
+        drop(one);
         assert!(format!("{stopped:#}").contains("1 merges owed"), "{stopped:#}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A compactor whose table goes from the catalog makes none, begins
+    /// nothing on it and deletes nothing, and its looks over the store fail;
+    /// so does one that begins on a table that another program has made anew
+    /// over the old one's files, as releases before this one did, and one that
+    /// had the old one makes none, since the catalog names an older version.
+    /// With the table back it goes on. One that is started while the table is
+    /// gone waits for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compactor_deletes_nothing_of_a_table_that_its_catalog_has_lost() {
+        use crate::iceberg::tests::{all_under, made_anew_by_an_older_release, named_before, of_three_commits};
+        let (dir, store, catalog, name, table) = of_three_commits().await;
+        let older = named_before(&table, 2);
+        drop(table);
+        let at = catalog.current(&name).await.unwrap().unwrap();
+        let location = format!("file://{}", dir.display());
+        // It keeps what a version replaced for an hour, and nothing that no version names.
+        let args = ["x", "--table", &location, "--name", "c1", "--look-secs", "0.02", "--merge-factor", "100", "--max-merge-factor", "100", "--quiet-secs", "0", "--upkeep-keep-secs", "3600", "--upkeep-interval-secs", "0.02", "--upkeep-orphan-secs", "0.001"].map(str::to_string);
+        let begin = |store: Store| {
+            let (args, metrics) = (Cli::parse_from(&args).args, Arc::new(Metrics::default()));
+            let counts = metrics.clone();
+            (tokio::spawn(async move { compact(store, &args, metrics).await }), counts)
+        };
+        let looks = |of: &Arc<Metrics>| (of.upkeep_runs.load(Relaxed), of.upkeep_failures.load(Relaxed));
+        let until = async |what: &str, holds: &dyn Fn() -> bool| {
+            let from = Instant::now();
+            while !holds() {
+                assert!(from.elapsed() < Duration::from_secs(60), "{what}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let (work, counts) = begin(store.clone());
+        until("looks are made", &|| looks(&counts).0 >= 2).await;
+        assert_eq!(looks(&counts).1, 0);
+        assert!(catalog.forget(&name).await.unwrap());
+        let before = all_under(&dir);
+        // The look that was under way may have begun before.
+        until("looks fail", &|| looks(&counts).1 >= 1).await;
+        let (good, failed) = looks(&counts);
+        until("looks fail", &|| looks(&counts).1 >= failed + 3).await;
+        assert_eq!(looks(&counts).0, good, "a look over a table that is gone was counted as a good one");
+        assert!(all_under(&dir) == before && catalog.current(&name).await.unwrap().is_none());
+        let said = || SAID.lock().unwrap().iter().filter(|said| said.contains(&store.url)).cloned().collect::<Vec<_>>();
+        assert_eq!(said(), [format!("the newest version of the table could not be read, and that is tried again at each look: the catalog at {} no longer has the table {name}, which this program had at version 4: nothing is committed to it. Its files are still at {}, and siglake catalog point puts it back", catalog.place(), store.url)]);
+        // One started meanwhile.
+        let (late, late_counts) = begin(store.clone());
+        until("it is said", &|| said().len() == 2).await;
+        assert!(said()[1].starts_with(&format!("the table has no compactor, and that is tried again at each look: the catalog at {} has no table {name}, and the files of one lie at {}: ", catalog.place(), store.url)), "{:?}", said());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!late.is_finished() && looks(&late_counts) == (0, 0) && said().len() == 2);
+
+        made_anew_by_an_older_release(&dir, &store).await;
+        until("looks fail", &|| looks(&late_counts).1 >= 3).await;
+        let had = looks(&counts);
+        until("looks fail", &|| looks(&late_counts).1 >= 6).await;
+        assert_eq!((looks(&counts), looks(&late_counts).0), (had, 0));
+        let now = all_under(&dir);
+        assert!(before.keys().filter(|file| !file.ends_with("metadata/v1.files.json.zst")).all(|file| now.contains_key(file)), "a file of the table that the catalog lost was deleted");
+        crate::catalog::point(&catalog, &name, &at, "us-west-2").await.unwrap();
+        let (good, _) = looks(&counts);
+        until("looks are good again", &|| looks(&counts).0 >= good + 3).await;
+        assert_eq!(crate::iceberg::read_snapshot(&store, Shape::Otel).await.unwrap().unwrap().rows, 150);
+        late.abort();
+
+        // While the catalog names an older version the one at work makes no
+        // look, and one that is started waits and says why.
+        assert!(catalog.swap(&name, Some(&at), &older).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (before, had) = (all_under(&dir), looks(&counts));
+        let (late, late_counts) = begin(store.clone());
+        // The one at work says it too, before it or after.
+        let line = format!("the table could not be opened, and that is tried again at each look: the catalog at {} names version 2 of the table {name}, and version 4 was made, with 150 rows: ", catalog.place());
+        until("it is said", &|| said().iter().any(|said| said.starts_with(&line))).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!late.is_finished() && all_under(&dir) == before);
+        assert_eq!((looks(&counts), looks(&late_counts)), (had, (0, 0)));
+        assert!(catalog.swap(&name, Some(&older), &at).await.unwrap());
+        until("looks are good again", &|| looks(&counts).0 >= had.0 + 3).await;
+        work.abort();
+        late.abort();
+        assert!(catalog.forget(&name).await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Where `SIGLAKE_TEST_CATALOG` names a database: a compactor that
+    /// starts while another session has the catalog's tables locked, for
+    /// longer than a statement waits there, waits for them and then works.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compactor_that_starts_while_the_catalog_is_locked_waits_for_it() {
+        use crate::catalog::tests::{drop_database, own_database};
+        let Some(url) = std::env::var("SIGLAKE_TEST_CATALOG").ok().filter(|url| !url.trim().is_empty()) else { return };
+        let (url, own) = (url.trim(), own_database(url.trim()).await);
+        let dir = std::env::temp_dir().join(format!("siglake-compact-locked-{}", uuid::Uuid::now_v7().simple()));
+        let location = format!("file://{}", dir.display());
+        let store = Store::open(&location.parse().unwrap(), "us-west-2").unwrap().unwrap();
+        let store = store.in_catalog(Catalog::postgres(&own), crate::catalog::TableName { namespace: "locked".to_string(), table: "logs".to_string() });
+        Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        let holder = crate::iceberg::tests::session(&own).await;
+        holder.batch_execute("BEGIN; LOCK TABLE iceberg_tables IN ACCESS EXCLUSIVE MODE").await.unwrap();
+        let args = Cli::parse_from(["x", "--table", &location, "--name", "c1", "--look-secs", "0.02", "--until-idle-secs", "0.05", "--upkeep=false"]).args;
+        let work = tokio::spawn(async move { compact(store, &args, Arc::new(Metrics::default())).await });
+        tokio::time::sleep(crate::catalog::LOCK_WAIT * 5 / 2).await;
+        assert!(!work.is_finished(), "{:?}", work.await);
+        holder.batch_execute("ROLLBACK").await.unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(30), work).await.expect("the compactor did not stop").unwrap().unwrap();
+        assert_eq!(report["compactor"].as_str(), Some("c1"), "{report}");
+        drop_database(url, &own).await;
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1236,6 +1400,54 @@ mod tests {
         }
         waiting.await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A compactor whose merge has lost a commit to another writer ends it at
+    /// its next look, though it is not told that a merge has ended and though
+    /// it no longer keeps the table by then, as one does not whose name ran
+    /// out while it was held up. It says so in its report, as no failure.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_compactor_ends_a_merge_whose_commit_another_writer_took() {
+        const NAME: &str = "a-compactor-ends-a-merge";
+        let store = Store { store: Arc::new(object_store::memory::InMemory::new()), prefix: NAME.to_string(), url: format!("memory:///{NAME}"), pointer: None, again: None };
+        let (store, watched) = crate::stops::Watched::over(&store);
+        let store = store.in_catalog(Catalog::memory(), TableName { namespace: "tests".to_string(), table: "ends".to_string() });
+        let (mut table, _) = crate::merge::tests::old_files(&store, 1).await;
+        // A day later, so that those before are old.
+        let newer = crate::iceberg::DataFile { path: store.url_for("data/ef-0.parquet"), size: 4096, rows: 10, min_ts_ns: 1_800_000_000_000_000_000, max_ts_ns: 1_800_000_000_000_000_999, sorted: true, day: None, stats: None, index: None, index_blob: None };
+        table.append(&[newer], None).await.unwrap();
+        watched.answers.send_replace(false);
+        let args = Cli::parse_from(["x", "--table", "null", "--name", "c1", "--target-rows", "1000", "--old-target-rows", "4000", "--look-secs", "0.05", "--lease-secs", "0.4", "--until-idle-secs", "0.3", "--upkeep=false"]).args;
+        let metrics = Arc::new(Metrics::default());
+        let compactor = tokio::spawn({
+            let (store, metrics) = (store.clone(), metrics.clone());
+            async move { compact(store, &args, metrics).await.unwrap() }
+        });
+        let began = Instant::now();
+        while watched.reading() == 0 {
+            assert!(began.elapsed() < Duration::from_secs(60) && !compactor.is_finished(), "the compactor begins no merge");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The table is another's to keep from here on, and it knows. Then the
+        // other merges some of the same commits.
+        table.let_go("c1").await.unwrap();
+        while !table.keep_as("c2", Duration::from_secs(600)).await.unwrap() {
+            assert!(began.elapsed() < Duration::from_secs(60), "the table is kept for good");
+            table.let_go("c1").await.unwrap();
+        }
+        while metrics.compactor_tables_kept.load(Relaxed) > 0 {
+            assert!(began.elapsed() < Duration::from_secs(60), "the compactor takes the table for its own yet");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        crate::merge::tests::written_again_by_another(&store, &["ab-00-000003.parquet"]).await;
+        let took = Instant::now();
+        while metrics.merges_overtaken.load(Relaxed) == 0 {
+            assert!(took.elapsed() < Duration::from_secs(10), "the merge goes on");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!((watched.reading(), watched.read()), (0, 0));
+        let report = tokio::time::timeout(Duration::from_secs(60), compactor).await.expect("the compactor does not stop").unwrap();
+        assert_eq!((report["merges_overtaken"].as_u64(), report["merge_failures"].as_u64(), report["old_merges"].as_u64()), (Some(1), Some(0), Some(0)), "{report}");
     }
 
     /// A compactor of a namespace keeps every table the catalog has under

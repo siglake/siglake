@@ -219,6 +219,26 @@ pub struct EngineArgs {
     /// table's location when not given.
     #[arg(long)]
     pub catalog_table: Option<String>,
+    /// Make the table anew where the files of one lie that the catalog does
+    /// not have: after `siglake catalog forget`, or a catalog's database put
+    /// back to before the table was made. Without this no table is made over
+    /// them, and `siglake catalog point` puts the one that was there back.
+    /// With it upkeep deletes the old one's files, with their rows. End every
+    /// server and compactor that has had the old one first: one that runs on
+    /// takes nothing of the new one. For one start of the server whose own
+    /// table it is (`--sink`), or for `siglake create-table`. It is never for
+    /// the tables that requests name: a server that has only those does not
+    /// start with it. Take it out again after.
+    #[arg(long)]
+    pub make_over_old_files: bool,
+
+    /// Go on from the version of a table that the catalog names where a later
+    /// one was made, without what was committed in that: after the catalog's
+    /// database was put back to an earlier time. Without this such a table is
+    /// not opened, and `siglake catalog point` has the catalog name the later
+    /// one again. It is for every table that is opened: give it for one start.
+    #[arg(long)]
+    pub go_on_from_older_version: bool,
     /// Uploads in flight before workers block.
     #[arg(long, default_value_t = 32)]
     pub max_uploads: usize,
@@ -552,6 +572,8 @@ impl EngineArgs {
             minutes: index.minutes,
             attributes: index.attributes_of(),
             index: Some(index),
+            over_old: self.make_over_old_files,
+            from_older: self.go_on_from_older_version,
         }
     }
 
@@ -679,6 +701,7 @@ pub struct Shared {
     waiting: Arc<crate::sink::Waiting>,
     io: Arc<Threads>,
     merge: Arc<Threads>,
+    sends: Arc<crate::commit::Sends>,
 }
 
 /// The places a server's merges and folds take, of every table of it: one for
@@ -722,6 +745,7 @@ impl Shared {
             waiting,
             io: Threads::new(args.io_threads, "io")?,
             merge: Threads::new(args.merge_threads, "merge")?,
+            sends: Default::default(),
         })
     }
 
@@ -736,9 +760,9 @@ impl Engine {
         Self::start_logged(args, metrics, None)
     }
 
-    /// [`Engine::start`] for a server with a write-ahead log of the name
-    /// `log`: its commits say which segments of the log they cover.
-    pub fn start_logged(args: &EngineArgs, metrics: Arc<Metrics>, log: Option<String>) -> Result<Engine> {
+    /// [`Engine::start`] for a server with the write-ahead log `log`: its
+    /// commits say which segments of the log they cover.
+    pub fn start_logged(args: &EngineArgs, metrics: Arc<Metrics>, log: Option<crate::commit::Log>) -> Result<Engine> {
         Self::start_shared(args, metrics, log, None, None)
     }
 
@@ -748,7 +772,7 @@ impl Engine {
     pub fn start_shared(
         args: &EngineArgs,
         metrics: Arc<Metrics>,
-        log: Option<String>,
+        log: Option<crate::commit::Log>,
         shared: Option<&Shared>,
         mended: Option<Arc<crate::repairs::Mended>>,
     ) -> Result<Engine> {
@@ -811,6 +835,8 @@ impl Engine {
                 minutes: index.minutes,
                 attributes: index.attributes_of(),
                 index: Some(index),
+                over_old: args.make_over_old_files,
+                from_older: args.go_on_from_older_version,
                 merge: merge_rt.as_ref().map(|rt| MergeConfig {
                     policy: args.merge_policy(),
                     jobs: args.merge_jobs,
@@ -827,10 +853,13 @@ impl Engine {
                     interval: Duration::from_secs_f64(args.upkeep_interval_secs),
                     orphans_after: (args.upkeep_orphan_secs > 0.0).then(|| Duration::from_secs_f64(args.upkeep_orphan_secs)),
                     retention: (args.retention_secs > 0.0).then(|| Duration::from_secs_f64(args.retention_secs)),
+                    anothers: false,
                 }),
                 compactor: args.compactor,
                 writer: args.writer_name(),
                 log,
+                sends: shared.map_or_else(Default::default, |shared| shared.sends.clone()),
+                one_of_several: shared.is_some(),
                 merge_places: Some(places.clone()),
                 behind: behind.clone(),
             },
@@ -893,6 +922,12 @@ impl Engine {
         self.committer.logged()
     }
 
+    /// Whether nothing is committed to the table for now, since its catalog
+    /// names an older version than this server has.
+    pub fn is_set_back(&self) -> bool {
+        self.committer.is_set_back()
+    }
+
     /// Whether files are merged behind ingest here (`--merge`, with a store
     /// and a catalog): only then is any file kept for its merge, whatever
     /// `--merge-keep-mb` says.
@@ -904,6 +939,7 @@ impl Engine {
     pub fn shutdown(self) -> Result<()> {
         // Workers flush and exit; that drops the last uploader handle once
         // in-flight uploads finish, which ends the committer's input.
+        self.committer.stops();
         self.pipeline.shutdown();
         let (store, committer) = (self.store, self.committer);
         let (done, left) = self.io.runtime().block_on(closed(store.as_ref(), committer));
@@ -1117,11 +1153,15 @@ mod tests {
                 minutes: false,
                 attributes: Default::default(),
                 index: None,
+                over_old: false,
+                from_older: false,
                 merge,
                 upkeep: None,
                 compactor: false,
                 writer: None,
                 log: None,
+                sends: Default::default(),
+                one_of_several: false,
                 merge_places: None,
                 behind: None,
             };

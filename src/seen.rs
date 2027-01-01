@@ -366,6 +366,17 @@ impl Seen {
     }
 }
 
+/// Forget what is kept beside the log in `wal_dir`: which of those requests'
+/// rows the table still has is not known, and one that is sent again is to be
+/// taken. Says how many files of keys there were.
+pub fn forget(wal_dir: &Path) -> Result<usize> {
+    let kept = kept(&wal_dir.join(KEPT_IN));
+    for (_, path) in &kept {
+        std::fs::remove_file(path).with_context(|| format!("delete {}", path.display()))?;
+    }
+    Ok(kept.len())
+}
+
 /// The files of keys in `dir`, each with the last moment it may have been
 /// added to, in unix milliseconds: the end of its window, whose beginning
 /// and length are its name.

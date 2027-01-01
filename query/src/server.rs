@@ -688,6 +688,7 @@ fn prometheus(engine: &Engine, served: &Served, tables: bool, answers: bool) -> 
         }
     }
     let _ = writeln!(text, "siglake_query_file_lists_passed_over {}", siglake::iceberg::lists_passed_over());
+    let _ = writeln!(text, "siglake_query_catalog_locks_waited_out {}", siglake::catalog::locks_waited_out());
     let held = engine.questions_memory();
     let _ = writeln!(text, "siglake_query_questions_memory_bytes {held}");
     let _ = writeln!(text, "siglake_query_questions_memory_limit_bytes {}", engine.questions_memory_limit());
@@ -4987,7 +4988,12 @@ mod tests {
 
     #[test]
     fn a_failure_known_before_the_time_is_over_is_told_as_itself_while_questions_have_every_thread() {
-        let endpoint = endpoint_of(Limits { rows: None, ..Limits::default() }, crate::Options { questions_memory_bytes: 8 << 20, ..crate::Options::default() });
+        // On two streams, however many processors there are. The rows of `late` are made 8,192 at a time and dealt
+        // to the streams in turn, and of the streams whichever is ready is read first. The rows with the hundred
+        // thousandth among them are the thirteenth so dealt: of two streams, six of the same one's come before
+        // them. Of thirteen or more they would be the first of theirs, and the failure may then be read before any
+        // row, which is told with a status and rightly.
+        let endpoint = endpoint_of(Limits { rows: None, ..Limits::default() }, crate::Options { questions_memory_bytes: 8 << 20, target_partitions: 2, ..crate::Options::default() });
         let (at, questions) = served(endpoint.clone(), 2);
         // What each question held is held by a task that is slow to end for longer than the question may take:
         // its reply waits until the question's time is over.

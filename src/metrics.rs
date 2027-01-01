@@ -57,6 +57,10 @@ macro_rules! counters {
                 snapshot.rewrites_left = rewrites.left;
                 [snapshot.looks_lost_after_put, snapshot.looks_lost_after_walk, snapshot.versions_taken_back, snapshot.versions_listed] = crate::iceberg::looks_counted();
                 snapshot.file_lists_passed_over = crate::iceberg::lists_passed_over();
+                [snapshot.commits_in_doubt, snapshot.rows_in_doubt] = crate::iceberg::in_doubt();
+                snapshot.commits_past_another_record = crate::iceberg::past_another_record();
+                [snapshot.tables_set_back, snapshot.catalog_set_backs] = crate::iceberg::set_back();
+                snapshot.catalog_locks_waited_out = crate::catalog::locks_waited_out();
                 // And these by the allocator.
                 snapshot.heap_committed_bytes = crate::heap::committed_bytes();
                 snapshot.heap_live_bytes = crate::heap::live_bytes();
@@ -197,6 +201,28 @@ counters! {
     /// table many servers write to (gauge), and the longest it has been.
     commit_pace_ms,
     commit_pace_max_ms,
+    /// Commits whose answer was lost and of which the table no longer said
+    /// whether they were made, of rows and of any other kind
+    /// ([`crate::iceberg::NotKnown`]); and the rows of those that were to
+    /// add any, which a server without a write-ahead log does not put in
+    /// again: they are in the table or they are lost.
+    commits_in_doubt,
+    rows_in_doubt,
+    /// Commits of rows made where the table bore another record of their
+    /// server's log than its own, by a server told not to stop at that
+    /// (`--wal-stop-at-another-record=false`): their rows may be in the
+    /// table twice ([`crate::iceberg::NotOurs`]).
+    commits_past_another_record,
+    /// Tables of which the catalog names an older version than this program
+    /// has, or one made without it, when it was last asked (gauge): nothing
+    /// is committed to them until that is over ([`crate::iceberg::SetBack`]).
+    /// And how often it came to that.
+    tables_set_back,
+    catalog_set_backs,
+    /// What was asked of the catalog's database and ended there undone, since
+    /// it waited for longer than it may, as a rule for what another session
+    /// has locked ([`crate::catalog::LOCK_WAIT`]). It is asked again.
+    catalog_locks_waited_out,
     /// Rows visible in the table.
     rows_committed,
     /// Files visible in the table.
@@ -320,8 +346,15 @@ counters! {
     /// snapshots that did it.
     merges,
     merge_commits,
-    /// Merges that failed, or whose files the table could not take.
+    /// Merges that failed, or whose files the table could not take. Where
+    /// another writer had taken commits of some of several put in it
+    /// together, that is only those: the others go in without them.
     merge_failures,
+    /// Merges ended where they were because another writer had taken a
+    /// commit of theirs out of the table: what they were making could not
+    /// have been put there. None of them has failed, and one given up for its
+    /// table being closed is not counted here.
+    merges_overtaken,
     /// Merges that failed and wait to be made again (gauge): each is kept
     /// out of the plans for a while, longer each time it fails, while the
     /// table's other merges go on.
@@ -441,6 +474,10 @@ counters! {
     /// of each table without a catalog this process keeps (gauge, see
     /// [`crate::upkeep::retire`]): left where they are until someone acts.
     upkeep_versions_apart,
+    /// Of the versions retired, those whose manifest list was not in the
+    /// store: releases up to 1.0.4 could delete one, see
+    /// [`crate::upkeep::retire`].
+    upkeep_versions_without_a_list,
     /// Retention: snapshots that took commits past it out of the table,
     /// and the files, rows and bytes that left with them.
     retention_commits,

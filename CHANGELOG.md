@@ -2,6 +2,219 @@
 
 ## 1.0.5, not yet released
 
+### Moving from 1.0.4
+
+- **Move every program of a table.** What this release mends of a table whose
+  catalog was put back or has it no longer, and of a commit whose answer was
+  lost, holds once every server, compactor and `siglake upkeep` that works on
+  the table is of this release. One of an older release beside them still makes
+  a table anew over the old one's files, still goes on from an earlier version,
+  and still deletes. Move what runs the table's upkeep first, the compactor or
+  the server that keeps the table. "Moving to 1.0.5" in
+  [docs/running.md](docs/running.md#moving-to-105) has the steps.
+- **See that no two servers have the same log name before you move.** The name
+  is in the file `log-name` of each log's directory, and two servers have the
+  same one where the directory of the one was copied for the other. Up to 1.0.4
+  both ran on, and could put rows in the table twice after a kill. From this
+  release each of the two ends itself once the other has committed.
+- **A server ends itself in one case more, and wherever it does it is with
+  status 1 now.** The new case is a table that bears another record of the
+  server's log than its own ("The rows of a commit that outlives its server",
+  below). It takes all of the server's tables with it, and the server is to be
+  started again. The other cases, a commit that fails for good, a log that
+  cannot be written and a batch that cannot be written, ended it by a signal
+  before (134 in a shell, and a core where one is kept). A crash of the program
+  is still a signal. A supervisor that starts a server again only after a
+  signal no longer does: of systemd that is `Restart=on-abnormal` and
+  `Restart=on-abort`; `on-failure` and `always` do.
+- **Nothing waits in the catalog's database for a lock for longer than five
+  seconds**, where 1.0.4 waited for as long as the lock was held. A
+  `lock_timeout` that was given to the programs' role on the advice of 1.0.4 is
+  no longer needed, and does no harm. What looks for the programs' statements
+  in `pg_stat_activity` finds them by another beginning: `SELECT
+  set_config('lock_timeout'`, with `UPDATE iceberg_tables SET
+  metadata_location` further on. And a server that has a table of its own and
+  others beside it (`--tables-root` with a `--sink` that is not `null`) ends
+  its start where the catalog is locked for longer than that. In 1.0.4 it
+  outlasted a lock of between five and ten seconds. A server or a compactor has
+  one connection to that database in ordinary work, as before, and up to four
+  while something holds a lock (more where `SIGLAKE_CATALOG_LOCK_SECS` is 0):
+  see that a limit of the role or of a pooler leaves room for them. See
+  "Changed".
+- **Some starts are refused that went on before**: on a table that its catalog
+  no longer has while its files are there, and on one of which a later version
+  was made than the catalog names. On the second `siglake upkeep` is refused as
+  well, with status 1. The line says what to run. A server of several tables
+  that has rows of such a table in its log does not start for any of its tables
+  until that is seen to. A script that empties a table with `siglake catalog
+  forget` and a start has to end every server and compactor of the table before
+  the `forget`: one that runs on takes nothing of the new table, and where its
+  line has a command, that one would put the old table back. A server's own
+  table (`--sink`) is then made by one start with `--make-over-old-files`, and
+  the start after it is without. One that requests name is made by `siglake
+  create-table <namespace.table> --tables-root ... --make-over-old-files`, with
+  what the old one had (`--shape traces` or `--shape metrics` where it is not
+  one of logs, `--partition day` where it is divided by days, and its `--index`
+  and `--retention-secs`, if any), before the servers are started. Or give the
+  new table another place. Where a table was put back on purpose, by hand in
+  the database, and nothing has been committed to it since, its next start may
+  be refused as well: `--go-on-from-older-version`, for one start, is the way
+  on.
+- **Where a table was made anew under an older release, upkeep now fails and
+  says so.** It says that `the files of another table lie at ...`, with that
+  one's newest version and rows and the command for each of the two ways, and
+  no longer deletes those files by itself. That can come up to a day after the
+  move, once something there is due to be deleted. If `--upkeep-orphan-secs 0`
+  was set as 1.0.4 advised, it comes when the setting is taken out. Take it out
+  only once every table has been seen to hold its rows: of a table that was put
+  back and written on from there, upkeep deletes the files that only the lost
+  versions name, and those rows cannot be had back then. No line says so, only
+  the count `siglake_upkeep_orphans` rises. What is left of the old table's
+  files stays until one of the two commands has been run.
+- **The way back from a catalog that was put back is another one.** 1.0.4's
+  steps began with killing every program and ended with an `UPDATE` or an
+  `INSERT` by hand. Now a program that sees it says so and waits, and `siglake
+  catalog point` does what the SQL did and deletes the lists that had to be
+  deleted by hand. The old steps are still in the guide, for what the programs
+  cannot see.
+- **The upkeep of a server or a compactor fails over a table that the catalog
+  no longer has**, at each look (`upkeep failed, to be tried again: ...`,
+  `siglake_upkeep_failures`). In 1.0.4 such a look found no version, and was
+  counted as one that had gone well. `siglake upkeep` ends with status 1 there,
+  as it did, and says now what lies at the table's place. Where it has opened
+  the table and its look fails it still ends with 0, and the failure is in
+  `error` of what it prints.
+- **A server with `--no-wal` lets go of the rows of a commit of which it cannot
+  tell whether it was made**, where 1.0.4 put them in again and could have them
+  in the table twice. They are in the table or they are lost, and the server
+  says so (`rows may be lost: ...`), counts them (`siglake_rows_in_doubt`) and
+  goes on. As a rule it takes a server that alone is cut off from the catalog
+  for more than half an hour, at the defaults, just as it commits. A server
+  that keeps its log, as every server does unless told, is not touched by this.
+- **Lines and figures that an alert may go by.** `commit of metadata version
+  ... has failed for ... s, and is still tried` comes once a minute by the
+  clock, with the seconds that have gone by; it came after a hundred and twenty
+  tries, each counted as half a second. A server whose table left its catalog
+  said at its end `metadata version ... exists but cannot be read` and now says
+  `the catalog at ... no longer has the table ...`. A merge that is ended
+  because another writer has taken a commit of it is counted in
+  `siglake_merges_overtaken` and no longer in `siglake_merge_failures`.
+
+### New
+
+- **`siglake catalog point <namespace.table> <metadata file>`** has the catalog
+  name a version of a table again: of a table that it no longer has, or of one
+  that it has at another version. It first sees that the version is whole, and
+  refuses one that lacks any file it names; it refuses a place that the catalog
+  has under another name; and it changes nothing where the catalog has come to
+  say something else meanwhile. Then it deletes the lists of files that are of
+  no version of the table any more, since readers and starts go by those. What
+  was committed to the version that the catalog named before is out of the
+  table then: no command puts two lines of versions together. It does not see
+  whether programs are running. Start every reader of the table again after it.
+- **`--make-over-old-files`** is for whoever means a new table in an old one's
+  place: for `siglake create-table`, or for one start of the server whose own
+  table it is (`--sink`). End every server and compactor that has had the old
+  table first, and start the others after the new one is made: one that runs on
+  takes nothing of the new table, and says so until it is ended and started
+  again. Upkeep deletes the old one's files then: at its next look the data
+  files that are more than a day older than the new table, at the defaults, and
+  the others as they come to that age. It is never for more than one table:
+  `create-workspace` does not take it, and neither does a server that has only
+  tables that requests name. Take it out of a unit file after that start: left
+  there, the table is made anew the next time that its catalog does not have
+  it.
+- **`--go-on-from-older-version`** is for one start of a server where the
+  earlier version is the one to keep. Stop every program that writes the table
+  first. What was committed after that version is out of the table then, and a
+  request of that time that is sent again to this server is taken again. The
+  start first sees that the earlier version is whole, and is refused where it
+  is not. It is for every table that the server opens, for as long as it runs:
+  once they are open start it again without.
+- **`siglake upkeep --of-another-table`** lets go of the files of a table over
+  which a release before this one made another. It goes with `--orphan-secs`,
+  and only this command has it.
+- **`--wal-stop-at-another-record=false`** has a server go on where it would
+  stop at another record of its log. **Rows can then be in the table twice**,
+  as in every release before. It is for the time until one of two servers has a
+  log of its own, or until `SIGLAKE_CATALOG` names the database that takes the
+  writes. The log says it at once and once a minute (`rows may be in the table
+  twice: ...`), and `siglake_commits_past_another_record` counts each such
+  commit.
+- **`SIGLAKE_CATALOG_LOCK_SECS`**, in the environment of a program, is how long
+  a statement of it may wait for a lock in the catalog's database: 5 unless
+  told, 3600 at the most, and 0 for no bound, as before: a commit then waits
+  for as long as the lock is held, that of a server that was killed as well,
+  the commits of the server's other tables wait behind it, and each server
+  leaves one more connection waiting in the database every ten seconds or so.
+- **Figures**, each of which stays at nothing in ordinary work, but for the
+  last:
+  - `siglake_tables_set_back`, how many tables of the program its catalog names
+    at an earlier version now, and `siglake_catalog_set_backs`, how often it
+    came to that. The first is one to put an alert on.
+  - `siglake_catalog_locks_waited_out`, and of a reader
+    `siglake_query_catalog_locks_waited_out`: statements that waited for a lock
+    for as long as they may.
+  - `siglake_commits_in_doubt`, commits of any kind of which it could not be
+    told whether they were made, and `siglake_rows_in_doubt`, the rows of those
+    that a server without a log let go of.
+  - `siglake_upkeep_versions_without_a_list`, old versions without a manifest
+    list that upkeep went on past, and `versions_without_a_list` in what
+    `siglake upkeep` prints.
+  - `siglake_merges_overtaken`, merges that were ended because another writer
+    had taken a commit of them.
+
+### Changed
+
+- **No statement that a server, a compactor or a reader sends to the catalog's
+  database waits for a lock for longer than five seconds.** While another
+  session held a table's row, a server of 1.0.4 left a statement and a
+  connection behind there every ten seconds or so, and each was still there
+  when the lock went. Now the database ends the statement, and one that waits
+  for several locks, one after another, after nine seconds. A commit that meets
+  this was not made, and is tried again after half a second, with its rows in
+  the log meanwhile. A start of a server of one table waits while the catalog
+  is locked, and so does a compactor's. A server of several tables starts, and
+  is not ready until the tables with rows left in its log are open; a request
+  for a table that is not open is answered 503 meanwhile. A reader goes on
+  answering from the version it last saw. It costs something where a lock is
+  held for longer by right, as by `VACUUM FULL` or a long migration: commits
+  wait in the log then, as while the catalog is away. The bound was tried on
+  Postgres 17. By what is known of Postgres, and not tried: up to its version
+  10 the nine seconds do not hold.
+- **A commit that waits for its table's row holds up no other table of the
+  server.** All that a program asked of the catalog went over one connection,
+  one thing behind the other. Now a commit that meets a lock waits on a
+  connection of its own. A program has four connections at the most where the
+  database answers: the one it asks over, and up to three for what waits for a
+  lock, each closed after it. With `SIGLAKE_CATALOG_LOCK_SECS` at 0 all of this
+  is as it was.
+- **A commit of rows takes two questions and answers of the catalog's
+  database** where it took six.
+- **The merges of a table that are put in together no longer fail together.**
+  Where another writer has taken a commit of one of them, only that one is
+  refused and the others go in; before, all were refused and made again. A
+  merge under way that has lost a commit so is ended when its table is next
+  looked at (by a compactor at its next look, by a server at its next commit of
+  rows or when another merge ends) in place of being made to its end and then
+  refused.
+- **A look of upkeep deletes nothing once the catalog names another table, or
+  an earlier version, than it did when the look began.** It asks right before
+  each delete: once or twice for each version that it retires, and once for
+  every thousand files that no version names, beside a few for the look as a
+  whole.
+- **A commit that is not one of rows first looks whether a later version of the
+  table was made than the catalog names**, before each try: it reads the
+  table's list of files for that (`metadata/current.files.json.zst`), which can
+  be megabytes for a table of very many files. A commit of rows does not, and
+  costs no more than before.
+- **`siglake catalog register` refuses more**: a table that has gone on in a
+  catalog since it was registered, which it put back to the version it was
+  registered at, and a place that the catalog has under another name.
+- **The names of a log's files are longer by six digits**
+  (`<wal-dir>/shard-<n>/<start>-<number>.wal`): see "Two servers on copies of
+  one log" under "Fixed". This release and those before it read each other's.
+
 ### Fixed
 
 - **A gzip body that does not decompress is answered 400, not 413.** The last
@@ -13,6 +226,310 @@
   large`, and now are told `request body does not decompress` (400,
   `INVALID_ARGUMENT`). A body that does decompress to more than may be taken
   is answered 413 as before, after it has been decompressed that far.
+
+- **A table that its catalog no longer has is not made anew over its old files,
+  and those are not deleted.** A server, `siglake create-table` or `siglake
+  create-workspace` that found no row for a table in the catalog made an empty
+  one at the same place, and upkeep then deleted the old one's files (1.0.4,
+  "Not in it yet": "A table that its catalog no longer names is made anew over
+  its old files, and those are then deleted"). Now no table is made where the
+  files of another lie, and nothing of them is deleted. The program says which
+  version is there, with how many rows, and the command that has it back. A
+  server's own table ends its start. A server of several tables that has none
+  of the table's rows in its log starts, and answers requests for that one 503.
+  One that has some does not start, for none of its tables, until the table is
+  back; the rows stay in its log. One that is at work when the row goes ends at
+  that table's next commit, with all its tables, as before, and with `--no-wal`
+  the rows that were not committed are lost. The same holds for a place that
+  the catalog has under another name, and there the line says the name. Data
+  files at a place that has no metadata file at all are not seen.
+
+  It was seen with the programs themselves, with the catalog in a Postgres and
+  the tables on a disk of the same machine. The row was taken out by `siglake
+  catalog forget` or by a `DELETE`, or the table was asked for by another name;
+  a server was started, or ran on. Every file of the table was still there, and
+  after the command every row was there once.
+- **A table is not written on from an earlier version than it has had, by a
+  program that knows of the later one.** Where the catalog's database was put
+  back to an earlier time, or a copy of it that lags answered, a server or a
+  compactor went on from the version that was named, and the rows committed
+  since were out of the table without a word (1.0.4, "Not in it yet": "A
+  catalog's database that is put back to an earlier state takes rows out of its
+  tables"). Now one that has the later version commits nothing and deletes
+  nothing. It says both versions, at once and once a minute, with the command
+  that puts the table forward, keeps what it takes in its log, and goes on by
+  itself once the catalog names its version again. Where the catalog names
+  another table under the name, made later than the one that the program had,
+  as after `--make-over-old-files`, the line says that and when it was made,
+  names the metadata file that the program had, and has no command, since the
+  one that puts a table forward would put the old table back in the new one's
+  place. The program waits there too, and takes the new table once it is ended
+  and started again; a server without a log loses the rows that it has then.
+  Where the new table was not meant, as one that a server of an earlier release
+  made by itself, the guide says how to have the old one back. Told to stop
+  while it is so, a server with a log ends with status 1 and says how many rows
+  are in the log and not in the table; one without a log waits, with its rows
+  in memory. A compactor, `siglake upkeep` and the start of a server find the
+  later version by the table's list of files where that names it, and a start
+  is then refused. **A second server that has not read the later version is not
+  among them**: see "Not in it yet". What to do in each case is under "When the
+  catalog's database is put back" in
+  [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back).
+
+  It was seen with the programs themselves: the table's row was set back by
+  hand in the database, under a server at work, before a start and beside a
+  compactor. That stands for a restore or a failover: no database was restored
+  in it or failed over. The line of another table was seen under a server with
+  a log and under one without, and a table that 1.0.4 had made anew by itself
+  was put aside again for the old one, with every row that this had. Of two
+  servers of which one had gone on from the earlier version, both at work when
+  the command was run, 21 of 22 acknowledged rows were in the table at the end:
+  the one that was missing had been committed to the earlier version before. Of
+  two servers that had each committed a later version, all 18 acknowledged rows
+  were there with the command for the last of the two versions, and 15 with
+  that for the one before it.
+- **A program whose commit was made, and whose answer was lost, knows it for
+  its own.** Two faults of 1.0.4 are mended by it ("Not in it yet": "A commit
+  that its writer does not know again", and "Where `SIGLAKE_CATALOG` sends what
+  is only read to a copy that lags, a commit can delete its own list of
+  manifests"). A program that was cut off from the catalog just as it
+  committed, while others made a hundred versions of the table or for longer
+  than versions are kept, took its own commit for another's. It then deleted
+  the manifest list of a merge, a drop or a gathering that was made, and upkeep
+  of the table failed from there on; and a server with `--no-wal` put the rows
+  in a second time. And where a copy of the catalog's database that lags was
+  asked, a commit of any program could delete its own list, and no server could
+  open the table until that was mended by hand.
+
+  A program now takes a commit for not made only where the table shows that.
+  For it, it goes through the versions made since, and sends the commit again,
+  as it was, where the catalog still names the version it was made from. Where
+  the table no longer shows it, which takes more than half an hour at the
+  defaults, or a store that refuses for a minute to give out an older version
+  while it gives out the newest, nothing is deleted and nothing is put in
+  again. What is left to merge is planned from what the table holds. The rows
+  of a server that keeps its log are known by the log's entry in the table, as
+  before; those of a server with `--no-wal` are let go of ("Moving from
+  1.0.4").
+- **Upkeep goes on past an old version whose manifest list is gone, where that
+  version was a merge, a drop or a gathering.** A table in a catalog that the
+  first of those two faults left with such a version is mended by it, once what
+  keeps it is of this release. Rows that the fault put in twice stay twice, and
+  a table that it left unreadable stays so. Upkeep failed at that version at
+  every look, and every version from there on stayed in the store. Now it says
+  so once (`upkeep: version ... has no manifest list in the store: ...`) and
+  counts it: the metadata of that version and of the one before it are taken
+  away, and nothing that either named is deleted with them. What no later
+  version names goes with the files that no version names, at the default a day
+  later. Where those are not looked for (`--upkeep-orphan-secs 0`, or `siglake
+  upkeep` without `--orphan-secs`) it stays in the store. What upkeep does not
+  go past is under "Not in it yet".
+- **The rows of a commit that outlives its server are not put in twice.** A
+  server that was killed while a commit of it waited in the catalog's database,
+  and that was started again before the database made that commit, put those
+  rows in the table a second time (1.0.4, "Not in it yet": "The rows of a
+  commit that outlives its server"). Two things keep from it. Such a commit no
+  longer waits longer than its bound, above. And if it is made all the same
+  after the next start has read the log back, the server finds at its next
+  commit that the table bears another record of its log than the last that it
+  read or wrote. It puts none of the rows in, says so, waits for six seconds at
+  the most for the commits of its other tables that are on their way, and
+  **ends itself with status 1**. The start after that goes by the record that
+  is there, and every row is in the table once. With `--no-wal` a server bears
+  no record, and none of this is for it.
+
+  The line says whose record it most likely is, by the clocks of the machines
+  that wrote them: that of a server that was killed, where the server is just
+  to be started again; that of another server that runs under this log's name,
+  where both are to be stopped until each has a log of its own; or an older
+  one, where the table was set back or a copy of the catalog's database was
+  asked. What to do is under "What to watch" in
+  [docs/running.md](docs/running.md#what-to-watch), at "A server that stops at
+  another record of its log".
+
+  It was seen with the program itself and the catalog in a Postgres 17. With
+  the bound, a server was killed while its commit waited for a lock, and was
+  started again: 15 rows sent, 15 in the table, and no server stopped. With the
+  bound off (`SIGLAKE_CATALOG_LOCK_SECS=0`) the server stopped once, and after
+  the next start the 15 rows were there once each.
+- **A question is no longer refused for memory where a part of it had only to
+  wait its turn.** A step about to make much at one time looked for room, and
+  only then whether another step was at work that would give some back. Where
+  that one was done between the two, the question was refused (507, kind
+  `memory`) though the room was free. 1.0.3 and 1.0.4 can do so (1.0.4, "Not in
+  it yet": "A question given up for memory that had only to wait its turn");
+  how often is not known, and no answer was wrong. A question for which there
+  is no room is refused as before.
+- **With `--spare-threads`, a spare thread no longer goes to sleep in the place
+  of another that is at work.** In 1.0.3 and 1.0.4 it could, where the runtime
+  had given its worker to another thread meanwhile. Then one more thread was
+  awake than was told, fewer slept later than were asked for, and
+  `siglake_query_spare_threads_let_in` could stay above 0 with nothing at work.
+  It came most often where processors were few. No question was lost or
+  answered wrongly in the runs that showed it. The setting is still to be tried
+  and not for production, and off unless it is given.
+- **A table that a reader has let go of no longer stays in memory until the
+  next question has ended.** Of the tables that it found through the catalog, a
+  reader lets go of those asked about longest ago, past `--tables-kept` (4,096
+  unless told) or `--tables-kept-mib`. Where something that a question had left
+  to be done, as the packing of a file's footer, still had a part of such a
+  table, the table could stay in memory all the same, with its list of files
+  and what was held of their metadata. `siglake_query_tables_kept` and
+  `siglake_query_tables_kept_bytes` no longer counted it. It could stay so
+  until the next question had ended: in a reader that nobody asked, until
+  somebody did. It was seen in a test. 1.0.3 and 1.0.4 can do so too, by the
+  code; how often is not known, and how much memory it was has not been
+  measured. By the code no answer was wrong and no table was lost: a question
+  about such a table finds it in the catalog again, as before.
+- **A merge that is let go of stops, and its memory is counted until it has.**
+  A merge or a fold that was let go of, because its table was closed, because
+  another file of the same merge failed, or because the store failed a fold,
+  went on working for a file nobody took, while its memory, and a fold's part
+  of the scratch disk, were counted free. Its threads are told now and stop
+  after the step they are at, and what it holds is counted until they have:
+  `siglake_merge_need_bytes` can stay up that much longer. A small merge made
+  whole in memory still goes to its end, and so does what `siglake merge` has
+  under way when one of its merges fails.
+- **Two merges of old files are not begun into the memory of one.** Two tables
+  of a process that planned at the same moment could each begin a merge of old
+  files or a fold into it. Looking for that memory and taking it are now one
+  step.
+- **Two servers on copies of one log no longer name its files alike.** The
+  files were named by the millisecond in which the server began the log. Where
+  two such servers began in the same one, what the first committed named a file
+  of the second's as well, and the second's next start deleted that file as one
+  whose rows are in the table: rows that it had acknowledged were lost, and
+  nothing said so. It was seen in a test. Six digits drawn by chance follow the
+  millisecond now.
+- **Several programs can be started at once on a database that has no catalog
+  yet.** All but one are told that the catalog's tables are there already,
+  which can be a moment before the database finds them. They asked once more,
+  at once, and a server of one table could end its start; started again it went
+  through. They ask again after a pause now.
+- **A reader reads a file's footer with what it says of the plain columns
+  that come after nested ones.** A footer is read without what it says of
+  the values of columns no question is narrowed by, and the reader that
+  chose the columns took a list of structs for one Parquet column where it
+  is several, so that the plain columns after one were looked for in the
+  wrong place. In a table of traces a footer was so read without the least
+  and greatest values of `dropped_events_count` and `dropped_links_count`,
+  and in a table of metrics without those of `resource_schema_url`,
+  `scope_schema_url`, `scope_name` and `scope_version`: a question that
+  compares one of them with a value was not told by them which row groups
+  and pages its rows are not in, and read that column there to find out.
+  The values of four columns within `events`, and of eleven within the
+  lists of a table of metrics, were read and kept for nothing: no question
+  is narrowed by those. No answer was wrong, and a table of logs was read
+  as it should be. So in every release since 1.0.0, by the code: what it
+  cost a question has not been measured.
+
+- **A token from standard input is read to the end of its first line, and no
+  longer.** `--token-stdin` read the whole of standard input, up to 64 KiB, and
+  so a caller that wrote a token's line and kept standard input open waited for
+  it to end. It reads the first line now and no more, and a line longer than
+  64 KiB is refused, as a token file that long is: before, the first 64 KiB of
+  the line were taken as the token.
+
+### Not in it yet
+
+- **A second server that has not read a table's later version commits its rows
+  on the earlier one.** Where the catalog's database was put back to an earlier
+  time, or a copy of it that lags answers, a server that has the table's last
+  version commits nothing on the earlier one and says so. A second server of
+  the same table that last looked before that version was made has not had it,
+  and nothing looks wrong to it: it commits its rows on the earlier version.
+  **Its first such commit writes the table's list of files over, and nothing
+  finds the later version afterwards**: only a program that has that version
+  still says so. If there is none, the rows committed in the later version are
+  out of the table without a word, and upkeep deletes their files in time.
+
+  Every other commit looks for a later version first. A commit of rows does
+  not: it would read that list, which can be megabytes, every few seconds.
+  Until that is mended: have one server for a table where the catalog's
+  database may be put back. Where there are more and it was put back, first
+  kill (SIGKILL) each server of a release before 1.0.5, which never says so,
+  and keep it from being started again until the command below was run. Then
+  find the last version that was made before the database was put back, as the
+  guide says: a server names in its line the one that it made or read last
+  itself, another can have made a later one, and what was committed after the
+  version that the command names is out of the table and in no log. Run the
+  command for that one at once, with the servers of this release at work, and
+  start none before it. What the second server commits before the command is
+  out of the table after it. What it has not committed then stays in its log,
+  where it has one, and goes into the table once that server is stopped and
+  started again after the command. Until then it says such a line itself, with
+  a command of its own: do not run that. Do not kill it before the command: in
+  a run one that was killed, and started again before it, committed the rows of
+  its log to the earlier version, and they were in neither the table nor the
+  log afterwards. Of a second server with `--no-wal` the rows that it has then
+  are lost, by the code. The steps, and what is different in Kubernetes, are
+  under "When the catalog's database is put back" in
+  [docs/running.md](docs/running.md#when-the-catalogs-database-is-put-back).
+- **A start, a compactor or upkeep that has no list to go by goes on from the
+  earlier version without a word.** They see that a later version was made by
+  the table's list of files alone (`metadata/current.files.json.zst`). There is
+  none where the server that made the later version was killed before it wrote
+  the list, and where the table has more than 200,000 files that are listed one
+  by one. It may also be damaged, or the store may refuse to give it out. **So
+  start nothing in order to see whether a table was put back**: ask `siglake
+  catalog where`, and look at the files, as the same section of the guide says.
+
+  What else is left of the two mends of a catalog that was put back, all of it
+  by the code:
+
+  - What a program asks before a try at a commit, and before a delete, it asks
+    a moment before. Where the catalog is put back in between, that one try or
+    that one delete, of a thousand files at the most, goes by what was so until
+    then.
+  - A program of an older release beside goes on as it did.
+  - `--make-over-old-files` or `--go-on-from-older-version` that is left in a
+    server's settings does its work again the next time, without a refusal. And
+    another server of the table, or one that is running, still knows the
+    requests that it took, and does not take one again whose rows have left the
+    table.
+  - A compactor, or a server without a log, that waits while others make some
+    hundred versions on the earlier line takes those for the table's.
+  - A server without a log that is killed while it waits loses the rows it has.
+  - A place whose metadata files are all gone is not known for a table's.
+- **A table that a copy of the catalog's database that lags has left without
+  its newest list is not mended by this release.** The program no longer
+  deletes that list, and copying the two files by hand, as 1.0.4 says under
+  "Not in it yet", is still the way for one that is in that state. One case
+  stays open: a commit lost its list so, and the catalog's database was put
+  back to a time before that commit afterwards. The catalog then names an
+  earlier file, and the file of that commit looks like that of one that was
+  given up. `siglake catalog point` refuses it while its list is not in the
+  store.
+- **Rows that can still be in a table twice after a kill.** A server that has
+  stopped at the record of another server under its log's name can still put
+  rows in twice at its next start, which the other had committed before it, and
+  so can the start of a server whose log directory was put back from an earlier
+  copy: by the code it was so in every release before. What to do is under "The
+  name of a log" in [docs/running.md](docs/running.md#the-name-of-a-log). Nor
+  does a server stop where another writer, with a clock thirty days ahead, has
+  taken its record out of the table meanwhile. And nothing takes out rows that
+  are there twice already.
+- **A database that hangs as it commits**, and not on a lock, is not ended by
+  the bound. By the code, and not tried: a server has up to two more
+  connections there for each table that is open, and a compactor one more for
+  itself, until the database is through with them. Of a server that was killed
+  then, the stop at another record is what keeps the rows from being put in
+  twice.
+- **Upkeep still fails at an old version without its manifest list where that
+  version added rows**, and says how many (`... and is not gone past: it added
+  ... rows, ...`). Those rows are most likely in the table twice, and stay so.
+  Their writer was a server without a log, or one of 1.0.0 or 1.0.1, with a log
+  or without: those two knew a commit by its snapshot alone. The way out by
+  hand is in the guide, as before. That upkeep goes through does not say that
+  no rows are twice: the version that first added them may have left the store
+  before they were put in again. Upkeep fails as before, too, where only the
+  aggregates of a version are gone (`names metadata/agg-...`), and in a table
+  without a catalog.
+- **A server's merge threads joined when it stops.** As in 1.0.4, a server that
+  has no table of its own (`--sink null --tables-root ...`) lets go of its
+  merge threads just as they end, each time it is told to stop. A crash of the
+  C library there would cost no rows, by reading and not by a run, but the exit
+  status and the last lines of the log.
 
 ## 1.0.4, 30 December 2026
 

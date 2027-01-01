@@ -288,8 +288,9 @@ are in the table, and can be asked, within a commit or two (five seconds a
 commit by default).
 
 What is acknowledged is in the table, for as long as the catalog's database
-keeps what it has answered: one that is put back to an earlier state takes rows
-out again ([running.md](running.md#when-the-catalogs-database-is-put-back)).
+keeps what it has answered: one that is put back to an earlier state can take
+rows out again
+([running.md](running.md#when-the-catalogs-database-is-put-back)).
 What a sender sends again, having
 had no answer, is in the table **once** where it is sent again to the
 server that took it: "Sent again", below.
@@ -325,10 +326,7 @@ that nothing else waits for and one look, and no record is read before its
 request is acknowledged.
 
 **Sent again.** *Exactly once is for one server: several servers do not
-share what they remember, as the end of this part says. And it is of
-requests: a commit that still waits in the catalog's database when its
-server is killed can put its rows in the table twice whatever the server
-remembers ([When the catalog is away](running.md#when-the-catalog-is-away)).*
+share what they remember, as the end of this part says.*
 A sender that has
 no answer to a request sends it again,
 and does not know whether the first was taken: the server may have been
@@ -395,7 +393,7 @@ again, once from the server the sender was given.
 | 413 | `RESOURCE_EXHAUSTED` | longer than it may be, as it arrives or decompressed, or of more rows than a request may hold, or of rows that repeat more than 128 GiB of what is said once for them, or with one row of more than 128 MiB (`--max-row-mb`); the text says which, with the sizes | no |
 | 415 | `UNIMPLEMENTED` | neither `application/x-protobuf` nor `application/json`, or an encoding that is not gzip or zstd; at a gRPC address, a content type that does not begin `application/grpc`, which is answered as plain HTTP with no gRPC status | no |
 | 429 | `UNAVAILABLE` | the server is well and has had no room for the request, or has been measuring others, for as long as one may wait (`--max-wait-secs`), over HTTP with `Retry-After: 1`; or the store takes none of the files of the request's table, and as many MiB of files are on their way to it as may be then, those of every table together (`--refused-uploads-mb`), which is said at once, or too many rows of the table wait for the merges of its old files and do not come down (`--merge-old-refuse-rows`, off unless it is given), which is said once the request has waited as for room, both over HTTP with `Retry-After: 5`; or the request's workspace has sent what it may (`--limits`), over HTTP with `Retry-After` the seconds until it has something left | yes |
-| 503 | `UNAVAILABLE` | the server has as many tables open as it may (`--max-tables`), cannot open the table now (the catalog is away), or is stopping; over HTTP with `Retry-After: 1`. Or the same request, sent before, is still on its way into the log | yes |
+| 503 | `UNAVAILABLE` | the server has as many tables open as it may (`--max-tables`), cannot open the table now (the catalog is away, or was put back to before the table or to an earlier version of it: [When the catalog's database is put back](running.md#when-the-catalogs-database-is-put-back)), or is stopping; over HTTP with `Retry-After: 1`. Or the same request, sent before, is still on its way into the log | yes |
 
 A token is checked before the body is read, for the workspace the headers
 name. Whether that workspace has sent what it may

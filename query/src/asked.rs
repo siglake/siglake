@@ -129,7 +129,10 @@ impl Left {
             let (tried, others) = {
                 // Not held while it waits: whoever had it next might wait for a thread to run on.
                 let _looks = self.looks.lock().unwrap_or_else(PoisonError::into_inner);
-                let (tried, others) = (room.tried(bytes)?, self.in_turn.load(SeqCst));
+                // How many have room, from before the look on: one that is done in the middle of
+                // it was in its way, and is no longer there to be counted after it.
+                let others = self.in_turn.load(SeqCst);
+                let tried = room.tried(bytes)?;
                 if tried.is_ok() {
                     room.in_turn = 1;
                     self.in_turn.fetch_add(1, SeqCst);
@@ -380,6 +383,30 @@ mod tests {
     #[test]
     fn the_most_one_value_may_be_of_is_told_or_a_part_of_the_memory() {
         assert_eq!((longest_for(None, 8 << 30), longest_for(Some(0), 8 << 30), longest_for(Some(3), 8 << 30), longest_for(None, 0)), ((8 << 30) / 5, 0, 3 << 20, 0));
+    }
+
+    /// The one step that has room is done just as another looks, after what is
+    /// promised was read: there was no room for the other then, and there is now,
+    /// and none has room in turn any more that it could wait for.
+    #[tokio::test]
+    async fn a_step_that_looks_for_room_as_the_one_before_it_is_done_is_not_refused() {
+        static BEFORE: Mutex<Option<Room>> = Mutex::new(None);
+        // What the process holds is read in the middle of a look.
+        fn read() -> u64 {
+            drop(BEFORE.lock().unwrap().take());
+            0
+        }
+        let left = Left::of(100 * MIB, 0, 32 * MIB, read, || {});
+        for _ in 0..3 {
+            let before = left.room_in_turn("a step", 60 * MIB).await.unwrap();
+            assert_eq!((left.promised(), left.in_turn.load(SeqCst)), (60 * MIB, 1));
+            *BEFORE.lock().unwrap() = Some(before);
+            let room = left.room_in_turn("a step", 60 * MIB).await.unwrap();
+            assert!(BEFORE.lock().unwrap().is_none());
+            assert_eq!((left.promised(), left.in_turn.load(SeqCst)), (60 * MIB, 1));
+            drop(room);
+            assert_eq!((left.promised(), left.refused(), left.in_turn.load(SeqCst)), (0, 0, 0));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

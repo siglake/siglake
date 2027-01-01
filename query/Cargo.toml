@@ -1,6 +1,6 @@
 [package]
 name = "siglake-query"
-version = "1.0.4"
+version = "1.0.5-rc.1"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/siglake/siglake"
@@ -60,6 +60,8 @@ hyper = { version = "1", features = ["client", "http2"] }
 # A test of a watch holds the clock still, and the clock is stepped where a
 # test waits as long as a reply may.
 tokio = { version = "1", features = ["test-util"] }
+# A test locks the catalog's tables, as another session of its database.
+tokio-postgres = "0.7"
 
 [profile.release]
 opt-level = 3
