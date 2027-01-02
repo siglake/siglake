@@ -52,6 +52,7 @@ pub struct NdjsonArgs {
     /// Field holding the time: epoch seconds, or an RFC 3339 string with Z or a numeric offset.
     #[arg(long, default_value = "timestamp")]
     pub timestamp_field: String,
+    /// Field to take for the body. Ignored when --body-template is given.
     #[arg(long, default_value = "message")]
     pub body_field: String,
     /// Build the body from other fields instead: text in which each
@@ -265,11 +266,14 @@ impl<'a> RequestBuilder<'a> {
             Some(Value::String(s)) => rfc3339_ns(&s).with_context(|| format!("unparsed timestamp {s:?}"))?,
             _ => 0,
         };
-        let body = match (&self.template, take(&mut doc, &a.body_field)) {
-            (Some(_), _) => templated,
-            (None, Some(Value::String(s))) => s,
-            (None, Some(other)) => other.to_string(),
-            (None, None) => String::new(),
+        let body = if self.template.is_some() {
+            templated
+        } else {
+            match take(&mut doc, &a.body_field) {
+                Some(Value::String(s)) => s,
+                Some(other) => other.to_string(),
+                None => String::new(),
+            }
         };
         let severity = match take(&mut doc, &a.severity_field) {
             Some(Value::String(s)) => s,
@@ -589,7 +593,7 @@ mod tests {
         let template = r#"{nginx.access.remote_ip} - {nginx.access.user_name} [{@timestamp}] "{nginx.access.method} {nginx.access.url} HTTP/{nginx.access.http_version}" {nginx.access.response_code} {nginx.access.body_sent.bytes} "{missing.field}""#;
         let args = Cli::parse_from([
             "x", "--input", "in.ndjson", "--out", "out.otlp", "--timestamp-field", "@timestamp", "--resource-keys", "beat,source", "--body-template", template,
-            "--rename", "beat.hostname=host.name,source=service.name",
+            "--rename", "beat.hostname=host.name,source=service.name", "--body-field", "nginx.access.url",
         ])
         .args;
         let mut builder = RequestBuilder::new(&args).unwrap();
@@ -604,10 +608,12 @@ mod tests {
             body.as_string::<i32>().value(0),
             r#"195.38.12.0 - - [2026-01-01T00:00:01.000Z] "GET /a.png HTTP/1.1" 304 781 "-""#
         );
-        // The fields the template read are still attributes: five of them
-        // text, and the response code and the bytes sent numbers.
-        let attributes = rows.column_by_name("log_attributes").unwrap().clone();
-        assert_eq!(attributes.as_map().value(0).len(), 5);
+        // Even the field named by --body-field stays when a template supplies the body.
+        let attributes = rows.column_by_name("log_attributes").unwrap().as_map().value(0);
+        assert_eq!(attributes.len(), 5);
+        let keys = attributes.column(0).as_string::<i32>();
+        let values = attributes.column(1).as_string::<i32>();
+        assert!((0..attributes.len()).any(|i| keys.value(i) == "nginx.access.url" && values.value(i) == "/a.png"));
         let numbers = rows.column_by_name("log_attributes_int").unwrap().clone();
         assert_eq!(numbers.as_map().values().as_primitive::<arrow::datatypes::Int64Type>().values(), &[781, 304]);
         let timestamp = rows.column_by_name("timestamp_ns").unwrap().clone();

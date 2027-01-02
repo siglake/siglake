@@ -4,6 +4,10 @@
 
 ### Changed
 
+- **`siglake prep-ndjson --body-template` keeps the original `message` as
+  an attribute.** In 1.0.5 it removed the field named by `--body-field`
+  even though the template supplied the body. With a template, that option
+  is now ignored. Without a template nothing changes (#40).
 - **Where a lock in the catalog's database is what holds a program up, the
   program says so to all that ask**: `the catalog at ... was locked a moment
   ago`, where 1.0.5 said `could not be reached a moment ago`. It is so where the
