@@ -2057,6 +2057,10 @@ pub(crate) async fn point(catalog: &Arc<Catalog>, table: &TableName, location: &
     }
     let Some(store) = Store::open(&sink, region)? else { bail!("give the location of a metadata file, not null") };
     let store = store.in_catalog(catalog.clone(), table.clone());
+    point_at(catalog, table, location, place, relative, version, store).await
+}
+
+async fn point_at(catalog: &Arc<Catalog>, table: &TableName, location: &str, place: &str, relative: &str, version: u64, store: Store) -> Result<serde_json::Value> {
     // Two tables at one place would delete each other's files.
     if let Some(other) = catalog.another_at(table, place).await? {
         bail!("the catalog at {} has the table at {place} as {other}: one table is not kept under two names", catalog.place());
@@ -2069,7 +2073,9 @@ pub(crate) async fn point(catalog: &Arc<Catalog>, table: &TableName, location: &
     if was.as_deref() != Some(location) && !catalog.swap(table, was.as_deref(), location).await? {
         bail!("the catalog at {} came to say something else of {table} meanwhile, and is left as it is: a server or a compactor of the table is running", catalog.place());
     }
-    crate::iceberg::lists_of_no_version(&store, relative).await?;
+    crate::iceberg::lists_of_no_version(&store, relative).await.with_context(|| {
+        format!("the catalog names version {version} of {table} now, and the lists of files of no version were not all deleted: do not run siglake catalog point again with this file, or it may put the table back if a server has committed since")
+    })?;
     if let Err(err) = crate::iceberg::list_again(&store).await {
         eprintln!("the catalog names version {version} of {table} now. The list of its files was not written, which its next server does: {err:#}");
     }
@@ -2266,6 +2272,26 @@ pub(crate) mod tests {
         assert!(catalog.swap(&name, Some(&at[2]), "file:///elsewhere/metadata/00001-2cd22b57-5127-4198-92ba-e4e67c79821b.metadata.json").await.unwrap());
         let said = to(&at[3]).await.unwrap_err();
         assert!(said.contains(&format!("has the table {name} at another place")), "{said}");
+        assert!(catalog.forget(&name).await.unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// When deleting stale file lists fails after `catalog.swap` already
+    /// succeeded, `point` says that the catalog now names the target version
+    /// and warns not to re-run the same command.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_point_whose_lists_are_not_deleted_says_the_catalog_moved() {
+        use crate::iceberg::tests::of_three_commits;
+        let (dir, store, catalog, name, table) = of_three_commits().await;
+        let before = crate::iceberg::tests::named_before(&table, 2);
+        let place = location_of(&before).unwrap();
+        let relative = before[place.len()..].trim_start_matches('/');
+        let faulty = Store { store: crate::faults::failing(store.store.clone(), "delete=1"), ..store.clone() };
+        let err = point_at(&catalog, &name, &before, place, relative, 2, faulty).await.unwrap_err();
+        let said = format!("{err:#}");
+        assert_eq!(catalog.current(&name).await.unwrap().as_deref(), Some(before.as_str()));
+        assert!(said.contains(&format!("the catalog names version 2 of {name} now")) && said.contains("do not run siglake catalog point again"), "{said}");
+        assert!(dir.join("metadata/v4.files.json.zst").exists());
         assert!(catalog.forget(&name).await.unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
     }

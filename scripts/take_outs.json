@@ -4991,6 +4991,13 @@
     "new": ""
   },
   {
+    "name": "a-point-that-fails-to-delete-lists-does-not-say-it-moved",
+    "file": "src/catalog.rs",
+    "by": "core: a_point_whose_lists_are_not_deleted_says_the_catalog_moved",
+    "old": "    crate::iceberg::lists_of_no_version(&store, relative).await.with_context(|| {\n        format!(\"the catalog names version {version} of {table} now, and the lists of files of no version were not all deleted: do not run siglake catalog point again with this file, or it may put the table back if a server has committed since\")\n    })?;",
+    "new": "    crate::iceberg::lists_of_no_version(&store, relative).await?;"
+  },
+  {
     "name": "a-server-whose-log-cannot-be-written-ends-by-a-signal",
     "file": "src/wal.rs",
     "by": "core: a_server_that_cannot_write_its_log_or_a_batch_ends_with_a_status a_server_killed_with_a_commit_out",
