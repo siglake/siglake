@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
+use bytes::Bytes;
 use clap::Args;
 use serde_json::Value;
 
@@ -25,7 +26,7 @@ use crate::pb::put_bytes;
 
 #[derive(Args, Debug, Clone)]
 pub struct NdjsonArgs {
-    /// NDJSON files, plain or gzip-compressed (.gz).
+    /// NDJSON files, plain or gzip-compressed (.gz, all members).
     #[arg(long, num_args = 1.., required = true)]
     pub input: Vec<PathBuf>,
     /// Payload file to write.
@@ -48,7 +49,7 @@ pub struct NdjsonArgs {
     /// are not named the OTel way: `beat.hostname=host.name`.
     #[arg(long, value_delimiter = ',')]
     pub rename: Vec<String>,
-    /// Field holding the time: epoch seconds, or an RFC 3339 string.
+    /// Field holding the time: epoch seconds, or an RFC 3339 string with Z or a numeric offset.
     #[arg(long, default_value = "timestamp")]
     pub timestamp_field: String,
     #[arg(long, default_value = "message")]
@@ -61,9 +62,10 @@ pub struct NdjsonArgs {
     pub body_template: Option<String>,
     #[arg(long, default_value = "level")]
     pub severity_field: String,
-    /// Top-level field renamed to the `service.name` resource attribute.
-    #[arg(long, default_value = "service")]
-    pub service_field: String,
+    /// Top-level field to take as `service.name` even if not listed in
+    /// --resource-keys. Unless given, rename `service` among the resource keys.
+    #[arg(long)]
+    pub service_field: Option<String>,
     /// Dotted path of the hex trace id.
     #[arg(long, default_value = "trace.id")]
     pub trace_id_field: String,
@@ -90,33 +92,15 @@ fn hex(s: &str, out: &mut Vec<u8>) -> bool {
     true
 }
 
-/// Nanoseconds since the epoch for `YYYY-MM-DDTHH:MM:SS[.fraction]Z`.
+/// Validate the calendar date and apply its offset before checking the epoch.
 fn rfc3339_ns(s: &str) -> Option<u64> {
-    let b = s.as_bytes();
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+    let time = chrono::DateTime::parse_from_rfc3339(s).ok()?;
+    // Chrono represents :60 as an extra second of nanoseconds. Do not
+    // silently turn it into the next minute in the Unix timestamp.
+    if time.timestamp_subsec_nanos() >= 1_000_000_000 {
         return None;
     }
-    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
-    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
-    let (hh, mm, ss) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    let rest = &s[19..];
-    let rest = rest.strip_suffix('Z')?;
-    let mut nanos = 0i64;
-    if let Some(frac) = rest.strip_prefix('.') {
-        let digits: String = frac.chars().take(9).collect();
-        nanos = digits.parse::<i64>().ok()? * 10i64.pow(9 - digits.len() as u32);
-    } else if !rest.is_empty() {
-        return None;
-    }
-    // Days from the civil date (Howard Hinnant's algorithm).
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    let secs = days * 86_400 + hh * 3600 + mm * 60 + ss;
-    u64::try_from(secs * 1_000_000_000 + nanos).ok()
+    u64::try_from(time.timestamp_nanos_opt()?).ok()
 }
 
 fn severity_number(text: &str) -> u32 {
@@ -296,10 +280,12 @@ impl<'a> RequestBuilder<'a> {
 
         // Resource { attributes = 1 }
         self.resource.clear();
-        for name in &a.resource_keys {
+        let service = a.service_field.as_deref().unwrap_or("service");
+        // Taking a key removes it, so an explicitly listed service is emitted once.
+        for name in a.resource_keys.iter().chain(&a.service_field) {
             let Some(value) = doc.as_object_mut().and_then(|m| m.remove(name)) else { continue };
             self.key.clear();
-            self.key.push_str(if *name == a.service_field { "service.name" } else { name });
+            self.key.push_str(if name == service { "service.name" } else { name });
             put_attrs(&mut self.resource, 1, &mut self.key, &value, &mut self.any, &self.renames);
         }
 
@@ -356,22 +342,14 @@ impl<'a> RequestBuilder<'a> {
     }
 }
 
-fn read_input(path: &Path) -> Result<Vec<u8>> {
-    let raw = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+fn read_input(path: &Path) -> Result<Bytes> {
+    let raw = Bytes::from(std::fs::read(path).with_context(|| format!("read {}", path.display()))?);
     if path.extension().is_none_or(|e| e != "gz") {
         return Ok(raw);
     }
-    if raw.len() < 18 {
-        bail!("{}: too short to be gzip", path.display());
-    }
-    // One gzip member, whose trailer holds the uncompressed size.
-    let size = u32::from_le_bytes(raw[raw.len() - 4..].try_into().unwrap()) as usize;
-    let mut out = vec![0u8; size];
-    let n = libdeflater::Decompressor::new()
-        .gzip_decompress(&raw, &mut out)
-        .map_err(|e| anyhow!("{}: gzip: {e}", path.display()))?;
-    out.truncate(n);
-    Ok(out)
+    // A file may be several members. The last trailer sizes only the last one.
+    let limit = crate::wire::held_at_most(&raw);
+    crate::wire::inflate(Encoding::Gzip, raw, limit).map_err(|e| anyhow!("{}: gzip: {e:?}", path.display()))
 }
 
 type Frames = Vec<(Vec<u8>, u32, u32)>;
@@ -484,6 +462,68 @@ mod tests {
         assert_eq!(rfc3339_ns("2023-01-01T07:58:37.000Z"), Some(1_672_559_917_000_000_000));
         assert_eq!(rfc3339_ns("2024-02-29T23:59:59.5Z"), Some(1_709_251_199_500_000_000));
         assert_eq!(rfc3339_ns("2023-01-01 07:58:37"), None);
+    }
+
+    #[test]
+    fn invalid_dates_and_times_are_not_normalized() {
+        for time in ["2023-02-29", "2024-04-31", "2024-13-01", "2024-01-00"] {
+            assert_eq!(rfc3339_ns(&format!("{time}T00:00:00Z")), None, "{time}");
+        }
+        for time in ["24:00:00", "00:60:00", "00:00:60", "00:00:61"] {
+            assert_eq!(rfc3339_ns(&format!("2024-01-01T{time}Z")), None, "{time}");
+        }
+    }
+
+    #[test]
+    fn offsets_are_applied_before_counting_nanoseconds() {
+        for time in ["2024-01-01T05:30:00.123456789+05:30", "2023-12-31T19:00:00.123456789-05:00"] {
+            assert_eq!(rfc3339_ns(time), Some(1_704_067_200_123_456_789), "{time}");
+        }
+        for offset in ["+24:00", "-01:60", "+01", "+0100"] {
+            assert_eq!(rfc3339_ns(&format!("2024-01-01T00:00:00{offset}")), None, "{offset}");
+        }
+        assert_eq!(rfc3339_ns("1970-01-01T00:00:00+01:00"), None);
+    }
+
+    #[test]
+    fn a_gzip_file_is_all_its_members_or_an_error() {
+        let path = std::env::temp_dir().join(format!("siglake-ndjson-{}.gz", uuid::Uuid::now_v7()));
+        let read = |raw: &[u8]| {
+            std::fs::write(&path, raw).unwrap();
+            let data = read_input(&path);
+            std::fs::remove_file(&path).unwrap();
+            data
+        };
+        let gzip = |data: &[u8]| compress(Encoding::Gzip, data).unwrap();
+        let mut raw = gzip(b"{}\n");
+        assert_eq!(&read(&raw).unwrap()[..], b"{}\n");
+        raw.extend(gzip(b"{}\n"));
+        assert_eq!(&read(&raw).unwrap()[..], b"{}\n{}\n");
+        raw.extend(gzip(b""));
+        raw.extend(gzip(b"{\"a\":1}\n"));
+        assert_eq!(&read(&raw).unwrap()[..], b"{}\n{}\n{\"a\":1}\n");
+        raw.extend(gzip(b"{}\n"));
+        assert_eq!(&read(&raw).unwrap()[..], b"{}\n{}\n{\"a\":1}\n{}\n");
+        raw.pop();
+        assert!(read(&raw).is_err());
+    }
+
+    #[test]
+    fn a_service_field_need_not_be_named_twice() {
+        for keys in ["region", "region,app"] {
+            let args = Cli::parse_from(["x", "--input", "in.ndjson", "--out", "out.otlp", "--service-field", "app", "--resource-keys", keys]).args;
+            let mut builder = RequestBuilder::new(&args).unwrap();
+            builder.add(serde_json::json!({"app": "cart"})).unwrap();
+            builder.add(serde_json::json!({"message": "no service"})).unwrap();
+            let mut batch = LogBatchBuilder::new();
+            assert_eq!(Decoder::new().decode(&builder.finish().0, &mut batch), 2);
+            let (rows, _) = batch.finish();
+            let resources = rows.column_by_name("resource_attributes").unwrap().as_map();
+            assert_eq!(rows.column_by_name("service_name").unwrap().as_string::<i32>().value(0), "cart");
+            assert_eq!(resources.value(0).len(), 1);
+            assert_eq!(resources.value(1).len(), 0);
+            assert_eq!(rows.column_by_name("log_attributes").unwrap().as_map().value(0).len(), 0);
+        }
     }
 
     #[test]

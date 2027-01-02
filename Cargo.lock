@@ -2371,6 +2371,7 @@ dependencies = [
  "arrow",
  "async-trait",
  "bytes",
+ "chrono",
  "clap",
  "crc32fast",
  "flume",
