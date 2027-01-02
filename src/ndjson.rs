@@ -265,11 +265,14 @@ impl<'a> RequestBuilder<'a> {
             Some(Value::String(s)) => rfc3339_ns(&s).with_context(|| format!("unparsed timestamp {s:?}"))?,
             _ => 0,
         };
-        let body = match (&self.template, take(&mut doc, &a.body_field)) {
-            (Some(_), _) => templated,
-            (None, Some(Value::String(s))) => s,
-            (None, Some(other)) => other.to_string(),
-            (None, None) => String::new(),
+        let body = if self.template.is_some() {
+            templated
+        } else {
+            match take(&mut doc, &a.body_field) {
+                Some(Value::String(s)) => s,
+                Some(other) => other.to_string(),
+                None => String::new(),
+            }
         };
         let severity = match take(&mut doc, &a.severity_field) {
             Some(Value::String(s)) => s,
@@ -620,5 +623,79 @@ mod tests {
         let entry = resource.as_map().value(0);
         let keys: Vec<&str> = entry.column(0).as_string::<i32>().iter().flatten().collect();
         assert!(keys.contains(&"host.name") && !keys.contains(&"beat.hostname"), "{keys:?}");
+
+        let decode = |args: &NdjsonArgs, doc: Value| -> (String, BTreeMap<String, String>) {
+            let mut builder = RequestBuilder::new(args).unwrap();
+            builder.add(doc).unwrap();
+            let (payload, _) = builder.finish();
+            let mut batch = LogBatchBuilder::new();
+            assert_eq!(Decoder::new().decode(&payload, &mut batch), 1);
+            let (rows, _) = batch.finish();
+            let body = rows.column_by_name("body").unwrap().as_string::<i32>().value(0).to_string();
+            let map = rows.column_by_name("log_attributes").unwrap();
+            let kv = map.as_map().value(0);
+            let (keys, values) = (kv.column(0).as_string::<i32>(), kv.column(1).as_string::<i32>());
+            let attrs = (0..kv.len()).map(|i| (keys.value(i).to_string(), values.value(i).to_string())).collect();
+            (body, attrs)
+        };
+        let args = |flags: &[&str]| -> NdjsonArgs {
+            let mut argv = vec!["x", "--input", "in.ndjson", "--out", "out.otlp"];
+            argv.extend_from_slice(flags);
+            Cli::parse_from(argv).args
+        };
+        let check = |flags: &[&str], doc: &str, body: &str, attrs: &[(&str, &str)]| {
+            let (got_body, got_attrs) = decode(&args(flags), serde_json::from_str(doc).unwrap());
+            assert_eq!(got_body, body, "flags {flags:?}, doc {doc}");
+            let expected: BTreeMap<String, String> = attrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            assert_eq!(got_attrs, expected, "flags {flags:?}, doc {doc}");
+        };
+        check(
+            &["--body-template", "{x}"],
+            r#"{"message":"original","x":"keep","meta":{"note":"nested"}}"#,
+            "keep",
+            &[("message", "original"), ("x", "keep"), ("meta.note", "nested")],
+        );
+        check(
+            &["--body-template", "{message}"],
+            r#"{"message":"original","x":"keep","meta":{"note":"nested"}}"#,
+            "original",
+            &[("message", "original"), ("x", "keep"), ("meta.note", "nested")],
+        );
+        check(
+            &["--body-template", "{x}", "--body-field", "custom"],
+            r#"{"custom":"custom original","x":"keep"}"#,
+            "keep",
+            &[("custom", "custom original"), ("x", "keep")],
+        );
+        check(
+            &["--body-template", "{custom}", "--body-field", "custom"],
+            r#"{"custom":"custom original","x":"keep"}"#,
+            "custom original",
+            &[("custom", "custom original"), ("x", "keep")],
+        );
+        check(
+            &["--body-template", "{x}", "--body-field", "meta.note"],
+            r#"{"meta":{"note":"nested body"},"x":"keep"}"#,
+            "keep",
+            &[("meta.note", "nested body"), ("x", "keep")],
+        );
+        check(
+            &["--body-template", "{meta.note}", "--body-field", "meta.note"],
+            r#"{"meta":{"note":"nested body"},"x":"keep"}"#,
+            "nested body",
+            &[("meta.note", "nested body"), ("x", "keep")],
+        );
+        check(
+            &["--body-template", "[{missing.field}]"],
+            r#"{"message":"original"}"#,
+            "[-]",
+            &[("message", "original")],
+        );
+        check(
+            &[],
+            r#"{"message":"plain body","x":"keep"}"#,
+            "plain body",
+            &[("x", "keep")],
+        );
     }
 }
