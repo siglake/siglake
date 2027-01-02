@@ -260,10 +260,10 @@ impl<'a> RequestBuilder<'a> {
         if let Some(parts) = &self.template {
             render(parts, &doc, &mut templated);
         }
-        let time = match take(&mut doc, &a.timestamp_field) {
-            Some(Value::Number(n)) => (n.as_f64().unwrap_or(0.0) * 1e9) as u64,
-            Some(Value::String(s)) => rfc3339_ns(&s).with_context(|| format!("unparsed timestamp {s:?}"))?,
-            _ => 0,
+        let (time, time_present) = match take(&mut doc, &a.timestamp_field) {
+            Some(Value::Number(n)) => ((n.as_f64().unwrap_or(0.0) * 1e9) as u64, true),
+            Some(Value::String(s)) => (rfc3339_ns(&s).with_context(|| format!("unparsed timestamp {s:?}"))?, true),
+            _ => (0, false),
         };
         let body = match (&self.template, take(&mut doc, &a.body_field)) {
             (Some(_), _) => templated,
@@ -294,6 +294,7 @@ impl<'a> RequestBuilder<'a> {
             &mut self.record,
             &enc::Record {
                 time_unix_nano: time,
+                time_unix_nano_present: time_present,
                 observed_time_unix_nano: 0,
                 severity_number: severity_number(&severity),
                 severity_text: severity.as_bytes(),
