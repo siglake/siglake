@@ -961,7 +961,12 @@ async fn tidy(table: &mut Table, cfg: &UpkeepConfig, merger: &Merger, metrics: &
                 metrics.retention_bytes.fetch_add(dropped.bytes, Relaxed);
             }
             Ok(_) => {}
-            Err(err) => table.say_left("rows past the table's retention stay for now", &err),
+            Err(err) => {
+                table.say_left("rows past the table's retention stay for now", &err);
+                if err.is::<SetBack>() {
+                    return;
+                }
+            }
         }
     }
     // And the commits no merge takes again are listed in fewer manifests.
@@ -982,6 +987,9 @@ async fn tidy(table: &mut Table, cfg: &UpkeepConfig, merger: &Merger, metrics: &
             Ok(_) => break,
             Err(err) => {
                 table.say_left("the table's settled commits stay in manifests of their own for now", &err);
+                if err.is::<SetBack>() {
+                    return;
+                }
                 break;
             }
         }
@@ -990,6 +998,9 @@ async fn tidy(table: &mut Table, cfg: &UpkeepConfig, merger: &Merger, metrics: &
     // one from here on.
     if let Err(err) = table.seal().await {
         table.say_left("the table's lists of files stay as they are for now", &err);
+        if err.is::<SetBack>() {
+            return;
+        }
     }
     look_over_store(table, cfg, metrics, look_over, looked_over);
 }
@@ -1576,6 +1587,52 @@ mod tests {
         catalog.compactor_gone("c2").await.unwrap();
         let one = compact_namespaces(catalog.clone(), &args("c1", "0.3"), Arc::new(Metrics::default())).await.unwrap();
         assert_eq!(worked(&one, false).len(), 8, "{one}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When `expire` finds nothing to expire and `drop_old` or `seal` sees
+    /// `SetBack`, `tidy` returns without spawning upkeep over the store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tidy_starts_no_upkeep_after_a_set_back() {
+        use crate::iceberg::tests::{named_before, of_three_commits, there};
+        let merger_for = |store: &Store, metrics: &Arc<Metrics>| {
+            let cfg = MergeConfig { policy: Default::default(), jobs: 1, old_jobs: 1, fetches: 1, keep_bytes: 1 << 20, left_after: None, quiet: None, runtime: tokio::runtime::Handle::current(), fold: None };
+            Merger::new(cfg, store.clone(), Shape::Otel, false, metrics.clone(), Some("c1".to_string()))
+        };
+
+        // Case 1: `seal` discovers `SetBack` on a freshly opened handle (`sealed == None`).
+        let (dir, store, catalog, name, table) = of_three_commits().await;
+        let (at, before) = (catalog.current(&name).await.unwrap().unwrap(), named_before(&table, 2));
+        drop(table);
+        let mut table = Table::open(store.clone(), TableOptions::default()).await.unwrap().unwrap();
+        assert!(catalog.swap(&name, Some(&at), &before).await.unwrap());
+        let metrics = Arc::new(Metrics::default());
+        let merger = merger_for(&store, &metrics);
+        let cfg = UpkeepConfig { keep: Duration::from_secs(3600), interval: Duration::ZERO, orphans_after: Some(Duration::from_secs(1)), retention: None, anothers: false };
+        let (mut look_over, mut looked_over) = (None, Instant::now() - Duration::from_secs(60));
+        tidy(&mut table, &cfg, &merger, &metrics, &mut look_over, &mut looked_over).await;
+        assert!(look_over.is_none(), "tidy spawned upkeep after seal hit SetBack");
+        assert!(catalog.forget(&name).await.unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Case 2: `drop_old` discovers `SetBack`.
+        let (dir, store, catalog, name, mut table) = of_three_commits().await;
+        let mut old_file = there(&store, "old", 1).await;
+        old_file.min_ts_ns = 1_000;
+        old_file.max_ts_ns = 1_000_000_000;
+        table.append(&[old_file], None).await.unwrap();
+        // Seal v5 first so `seal()` is a no-op and only `drop_old` can catch the set-back.
+        table.seal().await.unwrap();
+        let before = named_before(&table, 4);
+        let at = catalog.current(&name).await.unwrap().unwrap();
+        assert!(catalog.swap(&name, Some(&at), &before).await.unwrap());
+        let metrics = Arc::new(Metrics::default());
+        let merger = merger_for(&store, &metrics);
+        let cfg = UpkeepConfig { keep: Duration::from_secs(3600), interval: Duration::ZERO, orphans_after: Some(Duration::from_secs(1)), retention: Some(Duration::from_secs(1)), anothers: false };
+        let (mut look_over, mut looked_over) = (None, Instant::now() - Duration::from_secs(60));
+        tidy(&mut table, &cfg, &merger, &metrics, &mut look_over, &mut looked_over).await;
+        assert!(look_over.is_none(), "tidy spawned upkeep after drop_old hit SetBack");
+        assert!(catalog.forget(&name).await.unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

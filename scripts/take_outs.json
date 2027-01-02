@@ -5451,6 +5451,27 @@
     "new": ""
   },
   {
+    "name": "none-later-leaves-set-back-stuck",
+    "file": "src/iceberg.rs",
+    "by": "core: none_later_clears_set_back_once_the_list_is_gone",
+    "old": "                    if found.is_some() {\n                        self.behind.is(false);\n                    }",
+    "new": "                    self.behind.found(None);"
+  },
+  {
+    "name": "tidy-starts-upkeep-after-drop-old-set-back",
+    "file": "src/compact.rs",
+    "by": "core: tidy_starts_no_upkeep_after_a_set_back",
+    "old": "                table.say_left(\"rows past the table's retention stay for now\", &err);\n                if err.is::<SetBack>() {\n                    return;\n                }",
+    "new": "                table.say_left(\"rows past the table's retention stay for now\", &err);"
+  },
+  {
+    "name": "tidy-starts-upkeep-after-seal-set-back",
+    "file": "src/compact.rs",
+    "by": "core: tidy_starts_no_upkeep_after_a_set_back",
+    "old": "        table.say_left(\"the table's lists of files stay as they are for now\", &err);\n        if err.is::<SetBack>() {\n            return;\n        }",
+    "new": "        table.say_left(\"the table's lists of files stay as they are for now\", &err);"
+  },
+  {
     "name": "a-server-starts-with-other-indexes-than-its-tables",
     "file": "src/commit.rs",
     "by": "core: a_server_whose_indexes_are_not_its_tables_does_not_start",
