@@ -186,6 +186,12 @@
 
 ### Fixed
 
+- **`siglake prep-ndjson` keeps numeric seconds to the nanosecond**, as it
+  does RFC 3339 times. In 1.0.5 `1704067200.125` came out 64 ns early.
+  A time before the first nanosecond of 1970 or past the last nanosecond
+  the reader can store now fails the conversion. In particular, omit the
+  field for an unknown time: an explicit zero used to become a missing time
+  and take the server's time on ingest (#39, #41).
 - **The start of a server of one table waits while a table of the catalog's is
   locked**, and so does `siglake compact` of one table whose `--look-secs` is
   less than a second. In 1.0.5 both waited five seconds for the lock and ended

@@ -768,8 +768,13 @@ bash infra/node.sh <name> ssh           # then, on the machine, from ~/siglake:
 one JSON object per line. Input may be plain or gzip (`.gz`); every gzip
 member is read, and a broken member fails the conversion. `timestamp` takes
 seconds since the epoch or an RFC 3339 timestamp with `Z` or a numeric
-offset such as `+05:30`. The converter checks the date and time and keeps
-fractional seconds to nanoseconds. `--service-field app` takes `app` as the
+offset such as `+05:30`. Both forms keep fractional seconds to nanoseconds,
+dropping any finer digits. For example, `1704067200.125` and
+`2024-01-01T00:00:00.125Z` give the same time. The range is
+`1970-01-01T00:00:00.000000001Z` through `2262-04-11T23:47:16.854775807Z`.
+An invalid date or time outside that range fails the conversion. OTLP uses
+zero for an unknown time, so omit the field if the time is unknown.
+`--service-field app` takes `app` as the
 `service.name` resource attribute once, whether or not `--resource-keys`
 lists it. Without that option the resource key `service` supplies the name.
 
