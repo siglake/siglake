@@ -31,6 +31,16 @@
     "new": "        for name in &a.resource_keys {"
   },
   {
+    "name": "ndjson-template-takes-the-body-field",
+    "file": "src/ndjson.rs",
+    "by": "core: body_template_rebuilds_the_log_line",
+    "old": "        let body = if self.template.is_some() {",
+    "new": [
+      "        let body = if self.template.is_some() {",
+      "            take(&mut doc, &a.body_field);"
+    ]
+  },
+  {
     "name": "a-gzip-body-is-too-large-by-its-last-four-bytes",
     "file": "src/wire.rs",
     "by": "core: what_does_not_decompress_is_not_said_to_be_too_large",

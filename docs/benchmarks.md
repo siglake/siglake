@@ -773,6 +773,12 @@ fractional seconds to nanoseconds. `--service-field app` takes `app` as the
 `service.name` resource attribute once, whether or not `--resource-keys`
 lists it. Without that option the resource key `service` supplies the name.
 
+With `--body-template`, no field is taken for the body. For example,
+`--body-template '{http.method} {http.path}'` builds the body from those
+fields and leaves `message` as an attribute. `--body-field` has no effect
+with a template. Without a template the converter takes that field (`message`
+by default) for the body as before.
+
 **The two benchmarks of a billion rows**, as the tables above were made:
 one script fetches a release's two programs from the store, checks them,
 loads each corpus with them, has DuckDB count the table, and asks the
