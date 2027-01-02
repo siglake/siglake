@@ -829,6 +829,8 @@ pub mod enc {
     #[derive(Default, Clone, Copy)]
     pub struct Record<'a> {
         pub time_unix_nano: u64,
+        /// Preserve explicit zero (Unix epoch) separately from a missing timestamp.
+        pub time_unix_nano_present: bool,
         pub observed_time_unix_nano: u64,
         pub severity_number: u32,
         pub severity_text: &'a [u8],
@@ -842,7 +844,7 @@ pub mod enc {
     /// [`key_value`] calls on field 6 for attributes, then wrap the buffer with
     /// `put_bytes(scope_logs, 2, &out)`.
     pub fn record_start(out: &mut Vec<u8>, r: &Record<'_>) {
-        if r.time_unix_nano != 0 {
+        if r.time_unix_nano != 0 || r.time_unix_nano_present {
             put_fixed64(out, 1, r.time_unix_nano);
         }
         if r.severity_number != 0 {
@@ -1236,6 +1238,7 @@ mod tests {
             &mut rec,
             &enc::Record {
                 time_unix_nano: 42,
+                time_unix_nano_present: false,
                 observed_time_unix_nano: 43,
                 severity_number: 17,
                 severity_text: b"ERROR",

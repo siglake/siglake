@@ -302,6 +302,7 @@ impl Converter {
                         rec,
                         &enc::Record {
                             time_unix_nano: c.ts[row] as u64,
+                            time_unix_nano_present: false,
                             observed_time_unix_nano: 0,
                             severity_number: c.sev_num[row] as u32,
                             severity_text: c.sev_text.value(row).as_bytes(),
