@@ -1,5 +1,19 @@
 [
   {
+    "name": "ndjson-round-seconds-through-a-double",
+    "file": "src/ndjson.rs",
+    "by": "core: numeric_times_agree_with_their_rfc3339_forms",
+    "old": "            decimal_ns(text).with_context(|| format!(\"unparsed timestamp {text}\"))?",
+    "new": "            decimal_ns(&text.parse::<f64>()?.to_string()).with_context(|| format!(\"unparsed timestamp {text}\"))?"
+  },
+  {
+    "name": "ndjson-explicit-epoch-is-missing",
+    "file": "src/ndjson.rs",
+    "by": "core: an_explicit_time_must_fit_and_cannot_mean_missing",
+    "old": "    if ns == 0 {",
+    "new": "    if false {"
+  },
+  {
     "name": "ndjson-only-the-first-gzip-member",
     "file": "src/ndjson.rs",
     "by": "core: a_gzip_file_is_all_its_members_or_an_error",

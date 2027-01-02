@@ -49,7 +49,8 @@ pub struct NdjsonArgs {
     /// are not named the OTel way: `beat.hostname=host.name`.
     #[arg(long, value_delimiter = ',')]
     pub rename: Vec<String>,
-    /// Field holding the time: epoch seconds, or an RFC 3339 string with Z or a numeric offset.
+    /// Field holding the time: epoch seconds, or RFC 3339 with Z or a numeric offset.
+    /// Earliest: 1970-01-01T00:00:00.000000001Z. Zero means missing in OTLP.
     #[arg(long, default_value = "timestamp")]
     pub timestamp_field: String,
     #[arg(long, default_value = "message")]
@@ -101,6 +102,70 @@ fn rfc3339_ns(s: &str) -> Option<u64> {
         return None;
     }
     u64::try_from(time.timestamp_nanos_opt()?).ok()
+}
+
+// The JSON parser has already checked the number's syntax. Move the decimal
+// point to nanoseconds before reading the digits, dropping finer fractions
+// as for RFC 3339. The reader stores nanoseconds in a signed 64-bit column.
+fn decimal_ns(text: &str) -> Option<u64> {
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().ok()?),
+        None => (text, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let places = usize::try_from(whole.len() as i64 + 9 + i64::from(exponent)).ok()?;
+    let digits = whole.bytes().chain(fraction.bytes());
+    let zeros = places.saturating_sub(whole.len() + fraction.len());
+    let mut ns = 0i64;
+    for digit in digits.take(places) {
+        let digit = (digit as char).to_digit(10)?; // also rejects a leading minus
+        ns = ns.checked_mul(10)?.checked_add(i64::from(digit))?;
+    }
+    let scale = 10i64.checked_pow(zeros.try_into().ok()?)?;
+    Some(ns.checked_mul(scale)? as u64)
+}
+
+// Only a decimal or exponent needs a second look at the line. Follow the
+// same dotted path and last-key-wins rule as `take`, including escaped keys.
+fn raw_number<'a>(line: &'a [u8], path: &str) -> Result<&'a str> {
+    use serde_json::value::RawValue;
+    // Skip other fields without allocating keys for the common case. A
+    // duplicate timestamp fails this fast path and uses the map below.
+    #[derive(serde::Deserialize)]
+    struct Time<'a> {
+        #[serde(borrow)]
+        timestamp: &'a RawValue,
+    }
+    if path == "timestamp" {
+        if let Ok(time) = serde_json::from_slice::<Time>(line) {
+            return Ok(time.timestamp.get());
+        }
+    }
+    let mut raw = std::str::from_utf8(line)?;
+    for key in path.split('.') {
+        let object: BTreeMap<String, &RawValue> = serde_json::from_str(raw)?;
+        raw = object.get(key).context("missing timestamp")?.get();
+    }
+    Ok(raw)
+}
+
+fn timestamp_ns(line: &[u8], path: &str, value: Value) -> Result<u64> {
+    let ns = match value {
+        Value::Number(n) if n.is_f64() => {
+            let text = raw_number(line, path)?;
+            decimal_ns(text).with_context(|| format!("unparsed timestamp {text}"))?
+        }
+        Value::Number(n) => n.as_u64()
+            .and_then(|s| s.checked_mul(1_000_000_000))
+            .filter(|&ns| ns <= i64::MAX as u64)
+            .with_context(|| format!("unparsed timestamp {n}"))?,
+        Value::String(s) => rfc3339_ns(&s).with_context(|| format!("unparsed timestamp {s:?}"))?,
+        _ => return Ok(0),
+    };
+    if ns == 0 {
+        return Err(anyhow!("unparsed timestamp: OTLP reserves zero for missing time; earliest is 1970-01-01T00:00:00.000000001Z"));
+    }
+    Ok(ns)
 }
 
 fn severity_number(text: &str) -> u32 {
@@ -253,7 +318,8 @@ impl<'a> RequestBuilder<'a> {
         })
     }
 
-    fn add(&mut self, mut doc: Value) -> Result<()> {
+    fn add(&mut self, line: &[u8]) -> Result<()> {
+        let mut doc: Value = serde_json::from_slice(line).context("bad JSON line")?;
         let a = self.args;
         // Before anything is taken out: the template may name any field.
         let mut templated = String::new();
@@ -261,9 +327,8 @@ impl<'a> RequestBuilder<'a> {
             render(parts, &doc, &mut templated);
         }
         let time = match take(&mut doc, &a.timestamp_field) {
-            Some(Value::Number(n)) => (n.as_f64().unwrap_or(0.0) * 1e9) as u64,
-            Some(Value::String(s)) => rfc3339_ns(&s).with_context(|| format!("unparsed timestamp {s:?}"))?,
-            _ => 0,
+            Some(value) => timestamp_ns(line, &a.timestamp_field, value)?,
+            None => 0,
         };
         let body = match (&self.template, take(&mut doc, &a.body_field)) {
             (Some(_), _) => templated,
@@ -385,8 +450,7 @@ pub fn run_prep_ndjson(args: NdjsonArgs) -> Result<()> {
                     if args.max_docs_per_file.is_some_and(|max| docs >= max) {
                         break;
                     }
-                    let doc: Value = serde_json::from_slice(line).with_context(|| format!("{}: bad JSON line", path.display()))?;
-                    builder.add(doc)?;
+                    builder.add(line).with_context(|| path.display().to_string())?;
                     docs += 1;
                     if builder.docs >= args.batch_rows {
                         emit(&mut builder)?;
@@ -486,6 +550,55 @@ mod tests {
     }
 
     #[test]
+    fn numeric_times_agree_with_their_rfc3339_forms() {
+        let defaults = Cli::parse_from(["x", "--input", "in", "--out", "out"]).args;
+        let mut builder = RequestBuilder::new(&defaults).unwrap();
+        builder.add(br#"{"timestamp":1704067200.0000000019}"#).unwrap();
+        let numeric = builder.finish();
+        builder.add(br#"{"timestamp":"2024-01-01T00:00:00.000000001Z"}"#).unwrap();
+        assert_eq!(numeric, builder.finish());
+
+        let args = Cli::parse_from(["x", "--input", "in", "--out", "out", "--timestamp-field", "event.time"]).args;
+        let mut builder = RequestBuilder::new(&args).unwrap();
+        let cases = [
+            ("1704067200", "2024-01-01T00:00:00Z", 1_704_067_200_000_000_000i64),
+            ("1704067200.125", "2024-01-01T00:00:00.125Z", 1_704_067_200_125_000_000),
+            ("1704067200.000001", "2024-01-01T00:00:00.000001Z", 1_704_067_200_000_001_000),
+            ("1704067200.000000001", "2024-01-01T00:00:00.000000001Z", 1_704_067_200_000_000_001),
+            ("1.704067200001E+9", "2024-01-01T00:00:00.001Z", 1_704_067_200_001_000_000),
+            ("1e-9", "1970-01-01T00:00:00.000000001Z", 1),
+            ("9223372036.854775807", "2262-04-11T23:47:16.854775807Z", i64::MAX),
+        ];
+        for (number, date, _) in cases {
+            // The last key wins, even when escaped. Ignore unrelated keys of the same name.
+            builder.add(format!(r#"{{"time":2,"event":{{"time":3,"t\u0069me":{number}}}}}"#).as_bytes()).unwrap();
+            builder.add(format!(r#"{{"time":2,"event":{{"time":"{date}"}}}}"#).as_bytes()).unwrap();
+        }
+        let mut batch = LogBatchBuilder::new();
+        Decoder::new().decode(&builder.finish().0, &mut batch);
+        let (rows, _) = batch.finish();
+        let times = rows.column_by_name("timestamp_ns").unwrap().as_primitive::<arrow::datatypes::Int64Type>();
+        for (i, (number, _, expected)) in cases.iter().enumerate() {
+            assert_eq!(&times.values()[2 * i..2 * i + 2], &[*expected, *expected], "{number}");
+        }
+    }
+
+    #[test]
+    fn an_explicit_time_must_fit_and_cannot_mean_missing() {
+        let args = Cli::parse_from(["x", "--input", "in", "--out", "out"]).args;
+        let mut builder = RequestBuilder::new(&args).unwrap();
+        for t in [
+            "0", "0.0", "-1", "-0.125", "1e-10", "1e30", "9223372037", "9223372036.854775808",
+            r#""1970-01-01T00:00:00Z""#, r#""1970-01-01T01:00:00+01:00""#,
+        ] {
+            let err = builder.add(format!(r#"{{"timestamp":{t}}}"#).as_bytes()).unwrap_err();
+            assert!(err.to_string().contains("unparsed timestamp"), "{t}: {err}");
+        }
+        builder.add(br#"{"message":"no timestamp"}"#).unwrap();
+        assert_eq!(builder.finish().1, 1);
+    }
+
+    #[test]
     fn a_gzip_file_is_all_its_members_or_an_error() {
         let path = std::env::temp_dir().join(format!("siglake-ndjson-{}.gz", uuid::Uuid::now_v7()));
         let read = |raw: &[u8]| {
@@ -513,8 +626,8 @@ mod tests {
         for keys in ["region", "region,app"] {
             let args = Cli::parse_from(["x", "--input", "in.ndjson", "--out", "out.otlp", "--service-field", "app", "--resource-keys", keys]).args;
             let mut builder = RequestBuilder::new(&args).unwrap();
-            builder.add(serde_json::json!({"app": "cart"})).unwrap();
-            builder.add(serde_json::json!({"message": "no service"})).unwrap();
+            builder.add(br#"{"app": "cart"}"#).unwrap();
+            builder.add(br#"{"message": "no service"}"#).unwrap();
             let mut batch = LogBatchBuilder::new();
             assert_eq!(Decoder::new().decode(&builder.finish().0, &mut batch), 2);
             let (rows, _) = batch.finish();
@@ -536,7 +649,7 @@ mod tests {
             r#"{"timestamp":1704067202,"message":"c","level":"info","region":"r1","service":"search","host":{"name":"h1","ip":"10.0.0.1"},"ok":true}"#,
         ];
         for doc in docs {
-            builder.add(serde_json::from_str(doc).unwrap()).unwrap();
+            builder.add(doc.as_bytes()).unwrap();
         }
         let (payload, n) = builder.finish();
         assert_eq!(n, 3);
@@ -594,7 +707,7 @@ mod tests {
         .args;
         let mut builder = RequestBuilder::new(&args).unwrap();
         let doc = r#"{"@timestamp":"2026-01-01T00:00:01.000Z","source":"/var/log/nginx/access.log","beat":{"hostname":"web-1"},"nginx":{"access":{"user_name":"-","remote_ip":"195.38.12.0","url":"/a.png","body_sent":{"bytes":781},"method":"GET","response_code":304,"http_version":"1.1"}}}"#;
-        builder.add(serde_json::from_str(doc).unwrap()).unwrap();
+        builder.add(doc.as_bytes()).unwrap();
         let (payload, _) = builder.finish();
         let mut batch = LogBatchBuilder::new();
         assert_eq!(Decoder::new().decode(&payload, &mut batch), 1);
