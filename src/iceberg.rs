@@ -3292,7 +3292,9 @@ impl Table {
             Some((held, read)) if read.elapsed() < Behind::LIST_READ_EVERY => held.clone(),
             _ => {
                 let Some(held) = made_later(&self.store, self.state.version, &self.state.doc, found.is_some()).await? else {
-                    self.behind.found(None);
+                    if found.is_some() {
+                        self.behind.is(false);
+                    }
                     return Ok(true);
                 };
                 if found.is_none() && !still_named(pointer, location).await? {
@@ -10579,6 +10581,44 @@ pub(crate) mod tests {
             let plain = Table::open_or_create(store.clone(), created).await.err().unwrap();
             assert!(plain.is::<SetBack>(), "{plain:#}");
         }
+        assert!(catalog.forget(&name).await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// When `none_later` set the table back because of `current.files.json.zst`
+    /// and a later re-read finds no later version in the list, `behind.so` is
+    /// cleared too. When `by_list` was empty (set back by `named_now` instead),
+    /// `none_later` leaves `behind.so` set.
+    #[tokio::test(flavor = "current_thread")]
+    async fn none_later_clears_set_back_once_the_list_is_gone() {
+        let (dir, store, catalog, name, table) = of_three_commits().await;
+        let (at, before) = (catalog.current(&name).await.unwrap().unwrap(), named_before(&table, 2));
+        let list = dir.join("metadata/current.files.json.zst");
+        let saved = std::fs::read(&list).unwrap();
+        std::fs::remove_file(&list).unwrap();
+        assert!(catalog.swap(&name, Some(&at), &before).await.unwrap());
+
+        let handle = Table::open_or_create(store.clone(), TableOptions::default()).await.unwrap();
+        assert_eq!(handle.version(), 2);
+        std::fs::write(&list, &saved).unwrap();
+
+        let err = handle.none_later().await.unwrap_err();
+        assert!(err.is::<SetBack>(), "{err:#}");
+        assert!(handle.behind.so.load(Relaxed) && handle.behind.by_list().is_some());
+
+        // Remove the list and expire the re-read interval.
+        std::fs::remove_file(&list).unwrap();
+        if let Some((_, read)) = handle.behind.by_list.lock().unwrap().as_mut() {
+            *read -= Behind::LIST_READ_EVERY + Duration::from_secs(1);
+        }
+        assert!(handle.none_later().await.unwrap());
+        assert!(!handle.behind.so.load(Relaxed) && handle.behind.by_list().is_none());
+
+        // A set-back not tracked in `by_list` (e.g. from `named_now`) is left set.
+        handle.behind.is(true);
+        assert!(handle.none_later().await.unwrap());
+        assert!(handle.behind.so.load(Relaxed));
+
         assert!(catalog.forget(&name).await.unwrap());
         std::fs::remove_dir_all(&dir).ok();
     }
