@@ -763,6 +763,16 @@ bash infra/node.sh <name> build         # both programs, the reader's beside /da
 bash infra/node.sh <name> ssh           # then, on the machine, from ~/siglake:
 ```
 
+**Preparing NDJSON logs.** `siglake prep-ndjson --input logs.ndjson.gz
+--out logs.otlp --service-field app` makes a file of OTLP requests from
+one JSON object per line. Input may be plain or gzip (`.gz`); every gzip
+member is read, and a broken member fails the conversion. `timestamp` takes
+seconds since the epoch or an RFC 3339 timestamp with `Z` or a numeric
+offset such as `+05:30`. The converter checks the date and time and keeps
+fractional seconds to nanoseconds. `--service-field app` takes `app` as the
+`service.name` resource attribute once, whether or not `--resource-keys`
+lists it. Without that option the resource key `service` supplies the name.
+
 **The two benchmarks of a billion rows**, as the tables above were made:
 one script fetches a release's two programs from the store, checks them,
 loads each corpus with them, has DuckDB count the table, and asks the

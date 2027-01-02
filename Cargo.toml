@@ -17,6 +17,7 @@ anyhow = "1"
 arrow = { version = "60", default-features = false, features = ["ipc", "ipc_compression"] }
 async-trait = "0.1"
 bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
 flume = "0.12"

@@ -1,5 +1,36 @@
 [
   {
+    "name": "ndjson-only-the-first-gzip-member",
+    "file": "src/ndjson.rs",
+    "by": "core: a_gzip_file_is_all_its_members_or_an_error",
+    "old": "    let limit = crate::wire::held_at_most(&raw);",
+    "new": [
+      "    let limit = crate::wire::held_at_most(&raw);",
+      "    if let Some((first, _)) = crate::wire::first_member_back(Encoding::Gzip, &raw, limit, &mut 0) { return Ok(first); }"
+    ]
+  },
+  {
+    "name": "ndjson-an-extra-second-rolls-into-the-next-minute",
+    "file": "src/ndjson.rs",
+    "by": "core: invalid_dates_and_times_are_not_normalized",
+    "old": "    if time.timestamp_subsec_nanos() >= 1_000_000_000 {",
+    "new": "    if time.timestamp_subsec_nanos() > 1_000_000_000 {"
+  },
+  {
+    "name": "ndjson-the-offset-left-out",
+    "file": "src/ndjson.rs",
+    "by": "core: offsets_are_applied_before_counting_nanoseconds",
+    "old": "    u64::try_from(time.timestamp_nanos_opt()?).ok()",
+    "new": "    u64::try_from(time.naive_local().and_utc().timestamp_nanos_opt()?).ok()"
+  },
+  {
+    "name": "ndjson-the-service-must-be-a-resource-key",
+    "file": "src/ndjson.rs",
+    "by": "core: a_service_field_need_not_be_named_twice",
+    "old": "        for name in a.resource_keys.iter().chain(&a.service_field) {",
+    "new": "        for name in &a.resource_keys {"
+  },
+  {
     "name": "a-gzip-body-is-too-large-by-its-last-four-bytes",
     "file": "src/wire.rs",
     "by": "core: what_does_not_decompress_is_not_said_to_be_too_large",

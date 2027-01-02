@@ -242,7 +242,7 @@ enum Members {
 
 /// The most a gzip body can hold: a deflate stream grows to 1032 times its
 /// length and no further.
-fn held_at_most(body: &[u8]) -> usize {
+pub(crate) fn held_at_most(body: &[u8]) -> usize {
     body.len().saturating_mul(1032).saturating_add(64)
 }
 
