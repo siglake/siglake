@@ -310,6 +310,30 @@
   `INVALID_ARGUMENT`). A body that does decompress to more than may be taken
   is answered 413 as before, after it has been decompressed that far.
   (Pull request #24.)
+- **A compactor that finds, as it tidies a table, that the catalog names an
+  earlier version of it begins no look over the store.** 1.0.5 said so and began
+  the look all the same. Most often the look found it too, by the table's list
+  of files, deleted nothing, and counted one more in `siglake_upkeep_failures`.
+  Where there was no such list it went by the earlier version, by the code. It
+  could be so only where the catalog was put back within one turn of the
+  compactor. Not mended, by the code and not tried: a server that does its own
+  upkeep asks before its turn, but begins its look all the same where the
+  catalog is put back during the turn; and a compactor that tidies a table at
+  rest asks nobody before the look.
+- **A table that is gone on with is no longer counted as one whose catalog
+  names an earlier version.** Where a server had waited because the table's
+  list of files named a later version, and went on once the list named none,
+  `siglake_tables_set_back` stayed at 1 and the table was not closed for want
+  of requests: by the code until the server's next look of upkeep, ten minutes
+  at the default, and with `--compactor` until a commit of it met another
+  writer's or a merge of its own failed. One line of the log is no longer said
+  in that case: where 1.0.5 then said `the catalog at … names version … of the
+  table … now, and it is gone on with`, a server now just stops saying `for N
+  s now: …` each minute. Where the catalog names the later version again, the
+  line is said as before.
+  (Both were contributed in pull request #32. Their tests ran on x86-64 and
+  arm64, and with each of the three changed lines taken out in turn a test
+  failed.)
 
 ## 1.0.5, 1 January 2027
 
