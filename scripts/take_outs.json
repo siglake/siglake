@@ -31,6 +31,30 @@
     "new": "        for name in &a.resource_keys {"
   },
   {
+    "name": "ndjson-a-template-takes-the-body-field",
+    "file": "src/ndjson.rs",
+    "by": "core: body_template_rebuilds_the_log_line",
+    "old": [
+      "        let body = if self.template.is_some() {",
+      "            templated",
+      "        } else {",
+      "            match take(&mut doc, &a.body_field) {",
+      "                Some(Value::String(s)) => s,",
+      "                Some(other) => other.to_string(),",
+      "                None => String::new(),",
+      "            }",
+      "        };"
+    ],
+    "new": [
+      "        let body = match (&self.template, take(&mut doc, &a.body_field)) {",
+      "            (Some(_), _) => templated,",
+      "            (None, Some(Value::String(s))) => s,",
+      "            (None, Some(other)) => other.to_string(),",
+      "            (None, None) => String::new(),",
+      "        };"
+    ]
+  },
+  {
     "name": "a-gzip-body-is-too-large-by-its-last-four-bytes",
     "file": "src/wire.rs",
     "by": "core: what_does_not_decompress_is_not_said_to_be_too_large",
